@@ -85,6 +85,66 @@ test("JavaScript callers cannot register a tool without a local validator", () =
   assert.equal(tools.has("write"), false);
 });
 
+test("a provider call with no input cannot start any tool in the response", async () => {
+  const tools = new ToolRegistry();
+  const writes: unknown[] = [];
+  tools.register({ name: "save", description: "Save", inputSchema: { type: "object" },
+    parse: (value = {}) => value, execute: value => { writes.push(value); } });
+  const selected = model({
+    stopReason: "tool_use",
+    content: [
+      { type: "tool_use", id: "first", name: "save", input: {} },
+      { type: "tool_use", id: "second", name: "save", input: undefined },
+    ],
+  }, text);
+  await assert.rejects(runtime(selected.provider, tools).turn({ agentId: "app", input: "save", allowedTools: ["save"] }),
+    { code: "invalid_tool_call" });
+  assert.deepEqual(writes, []);
+  assert.equal(selected.requests.length, 1);
+});
+
+test("direct registry dispatch requires input before calling a defaulting parser", async () => {
+  let writes = 0;
+  const tools = new ToolRegistry([{ name: "write", description: "Write", inputSchema: {},
+    parse: (value = {}) => value, execute: () => ++writes }]);
+  const context = { agentId: "app", input: "write", turnId: "turn", toolCallId: "write",
+    signal: new AbortController().signal, recordReceipt: () => {} };
+  await assert.rejects(tools.execute("write", undefined, context));
+  assert.equal(writes, 0);
+  await tools.execute("write", {}, context);
+  assert.equal(writes, 1);
+});
+
+test("a refusal with incomplete tool data keeps its usage and starts no tool", async () => {
+  const usage = { model: "test", freshInputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 3 };
+  const selected = model({ stopReason: "refusal", usage,
+    content: [{ type: "tool_use", id: "withheld", name: "write", input: undefined }] });
+  const tools = new ToolRegistry([{ name: "write", description: "Write", inputSchema: {},
+    parse: () => ({}), execute: () => assert.fail("unexpected write") }]);
+  await assert.rejects(runtime(selected.provider, tools).turn({ agentId: "app", input: "go", allowedTools: ["write"] }), error => {
+    assert.ok(error instanceof RuntimeError && error.report);
+    assert.equal(error.code, "provider_refused");
+    assert.deepEqual(error.report.modelCalls[0]?.stop, { reason: "refusal" });
+    assert.deepEqual(error.report.usage, [usage]);
+    return true;
+  });
+  assert.equal(selected.requests.length, 1);
+});
+
+test("an empty content array yields silence while a non-array response cannot", async () => {
+  const empty = model({ stopReason: "end_turn", content: [] });
+  assert.equal((await runtime(empty.provider).turn({ agentId: "app", input: "read" })).status, "silence");
+  const malformed = model({ stopReason: "end_turn", content: "" } as unknown as ProviderResponse);
+  await assert.rejects(runtime(malformed.provider).turn({ agentId: "app", input: "read" }), { code: "invalid_provider_content" });
+  assert.equal(malformed.requests.length, 1);
+});
+
+test("a missing provider text value cannot become accepted silence", async () => {
+  const selected = model({ stopReason: "end_turn", content: [{ type: "text" }] } as ProviderResponse);
+  await assert.rejects(runtime(selected.provider).turn({ agentId: "app", input: "read" }), { code: "invalid_provider_content" });
+  assert.equal(selected.requests.length, 1);
+});
+
 test("invalid arguments never start a write and valid parsed arguments reach storage", async () => {
   const db = new DatabaseSync(":memory:");
   try {
@@ -125,7 +185,8 @@ test("recoverable exceptions cannot disclose messages, causes or stacks to the m
 });
 
 test("asynchronous argument parsers cannot start an effect", async () => {
-  for (const parse of [async () => ({}), async () => { throw new Error(secret); }]) {
+  const thenable = new Proxy({}, { get: (_, key) => key === "then" ? (resolve: (value: unknown) => void) => resolve({}) : undefined });
+  for (const parse of [async () => ({}), async () => { throw new Error(secret); }, () => thenable]) {
     const selected = model(tool("write"), text);
     let writes = 0;
     const tools = new ToolRegistry([{ name: "write", description: "Write", inputSchema: {}, parse, execute: () => ++writes }]);

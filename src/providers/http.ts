@@ -66,7 +66,19 @@ export function isRetryableHttpError(error: unknown): boolean {
 export function httpFailureInfo(error: unknown): { status: "rejected" | "unknown"; requestId?: string } {
   const failure = error instanceof HttpProviderError ? error : undefined;
   const status = failure?.status ?? 0;
-  return { status: status >= 400 && status < 500 && status !== 408 ? "rejected" : "unknown", requestId: failure?.requestId };
+  return { status: status >= 400 && status < 500 && status !== 408 ? "rejected" : "unknown", ...(failure?.requestId === undefined ? {} : { requestId: failure.requestId }) };
+}
+
+export function responseMetadata(requestId: string | undefined | null, responseId: unknown, usage: TokenUsage | undefined) {
+  return {
+    ...(requestId == null ? {} : { requestId }),
+    ...(typeof responseId === "string" && responseId.trim() ? { responseId } : {}),
+    ...(usage === undefined ? {} : { usage }),
+  };
+}
+
+function tokenCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 export function tokenUsage(model: unknown, input: unknown, output: unknown, details: unknown): TokenUsage | undefined {
@@ -75,18 +87,18 @@ export function tokenUsage(model: unknown, input: unknown, output: unknown, deta
     const counts = details == null ? {} : object(details);
     const read = counts.cached_tokens ?? 0;
     const write = counts.cache_write_tokens ?? 0;
-    if (![input, output, read, write].every((value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) return undefined;
-    const fresh = (input as number) - (read as number) - (write as number);
+    if (!tokenCount(input) || !tokenCount(output) || !tokenCount(read) || !tokenCount(write)) return undefined;
+    const fresh = input - read - write;
     if (fresh < 0) return undefined;
-    return { model, freshInputTokens: fresh, cacheReadTokens: read as number, cacheWriteTokens: write as number, outputTokens: output as number };
+    return { model, freshInputTokens: fresh, cacheReadTokens: read, cacheWriteTokens: write, outputTokens: output };
   } catch { return undefined; }
 }
 
 export function opaquePayload(content: AssistantBlock[], protocol: string): unknown | undefined {
-  const opaque = content.filter((block) => block.type === "opaque");
-  if (!opaque.length) return undefined;
-  if (opaque.length !== 1) throw new RuntimeError("ambiguous provider history", "provider_history_invalid");
-  const value = object(opaque[0].value);
+  const [opaque, extra] = content.filter((block) => block.type === "opaque");
+  if (!opaque) return undefined;
+  if (extra) throw new RuntimeError("ambiguous provider history", "provider_history_invalid");
+  const value = object(opaque.value);
   if (value.protocol !== protocol || value.payload === undefined) throw new RuntimeError("history belongs to an incompatible provider", "provider_history_invalid");
   return value.payload;
 }

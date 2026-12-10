@@ -17,7 +17,8 @@ sequenceDiagram
     App->>Runtime: Request, instructions, context, allowed tools
     Runtime->>Model: Check limits, then send request
     Model-->>Runtime: Please read this document
-    Runtime->>Tool: Validate arguments, then call tool
+    Runtime->>Runtime: Check every tool request has an ID, name and input
+    Runtime->>Tool: Run the argument parser, then call the tool
     Tool->>Tool: Check access and read document
     Tool-->>Runtime: Document contents
     Runtime->>Model: Check limits, then send tool result

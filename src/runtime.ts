@@ -9,7 +9,7 @@ import { defaultRetryPolicy, type RetryPolicy } from "./retry.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { readTraceInput, readTracingOptions, TurnTrace, type TraceSpan, type TracingOptions } from "./tracing.js";
 import {
-  ModelSafeToolError, RuntimeError, type AssistantBlock, type ModelCallHooks, type ModelProvider, type ProviderMessage,
+  ModelSafeToolError, RuntimeError, type AssistantBlock, type ModelCallHooks, type ModelCallRecord, type ModelProvider, type ProviderMessage,
   type StructuredTurnInput, type StructuredTurnResult, type SystemBlock, type ToolCallRecord,
   type ToolResultBlock, type ToolResultOverflowContext, type TurnContext, type TurnInput,
   type TurnReport, type TurnResult, type TurnObserver,
@@ -42,8 +42,14 @@ function systemBlocks(persona: string | SystemBlock[], cachePersona: boolean): S
 }
 
 function textFrom(content: AssistantBlock[]): string {
-  return content.filter((block): block is Extract<AssistantBlock, { type: "text" }> => block.type === "text")
-    .map((block) => block.text).join("").trim();
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
+    else if (block.type !== "opaque" && block.type !== "tool_use") {
+      throw new RuntimeError("provider returned invalid assistant content", "invalid_provider_content");
+    }
+  }
+  return parts.join("").trim();
 }
 
 function serialize(value: unknown): string {
@@ -72,7 +78,7 @@ export class SmallHourRuntime {
   private readonly maxModelCalls: number;
   private readonly maxTokens: number;
   private readonly maxToolResultCharacters: number;
-  private readonly tracing?: TracingOptions;
+  private readonly tracing: TracingOptions | undefined;
 
   constructor(private readonly options: RuntimeOptions) {
     this.tools = options.tools ?? new ToolRegistry();
@@ -141,9 +147,8 @@ export class SmallHourRuntime {
       return { ...result, trace: trace.summary() };
     };
     const { signal } = context;
-    const recordCheck = async (name: string, verdict: "accepted" | "rejected" | "unavailable", issues: readonly string[] = []) => {
+    const recordCheck = async (call: ModelCallRecord, name: string, verdict: "accepted" | "rejected" | "unavailable", issues: readonly string[] = []) => {
       if (!this.options.modelCalls?.check) return;
-      const call = report.modelCalls.at(-1)!;
       try { await timeout.run(() => this.options.modelCalls!.check!(call.callId, { name, verdict, issues },
         this.options.modelCalls!.record ? call.accounting : undefined)); }
       catch (cause) {
@@ -200,38 +205,45 @@ export class SmallHourRuntime {
         report.hops = hop + 1;
         const offeredTools = report.choice === undefined ? tools : tools.filter((tool) => tool.name !== choiceName);
         const allowed = new Set(offeredTools.map((tool) => tool.name));
-        const response = await completeModelCall(this.options.provider, {
+        const { response, call: modelCall } = await completeModelCall(this.options.provider, {
           system: systemBlocks(persona, this.options.cachePersona ?? true), messages, tools: offeredTools,
           maxTokens: input.maxTokens ?? this.maxTokens,
           ...(input.thinking ? { thinking: { enabled: true as const, budgetTokens: input.thinking.budgetTokens } } : {}),
           ...(input.structuredOutput ? { outputSchema: input.structuredOutput.schema } : {}), signal,
-        }, context, report, { retry: this.retry, maxModelCalls: this.maxModelCalls, hooks: this.options.modelCalls, deadline: timeout,
-          checkpoint: observer ? checkpoint : undefined, trace });
-        if (response.usage) await timeout.run(() => this.usage.record(response.usage!, context));
-        const said = textFrom(response.content);
-        const requested = response.content.filter((block): block is Extract<AssistantBlock, { type: "tool_use" }> => block.type === "tool_use");
+        }, context, report, { retry: this.retry, maxModelCalls: this.maxModelCalls, deadline: timeout,
+          ...(this.options.modelCalls ? { hooks: this.options.modelCalls } : {}), ...(observer ? { checkpoint } : {}), ...(trace ? { trace } : {}) });
+        const { usage } = response;
+        if (usage) await timeout.run(() => this.usage.record(usage, context));
+        if (!Array.isArray(response.content)) throw new RuntimeError("provider content must be an array", "invalid_provider_content");
         const usedIds = new Set(report.toolCalls.map((call) => call.id));
-        for (const request of requested) {
-          if (typeof request.id !== "string" || !request.id.trim() || usedIds.has(request.id)) {
+        const pending: { call: ToolCallRecord; toolInput: unknown }[] = [];
+        for (const block of response.content) {
+          if (block.type !== "tool_use") continue;
+          const { id, name, input: toolInput } = block;
+          if (typeof id !== "string" || !id.trim() || usedIds.has(id)) {
             throw new RuntimeError("provider tool call IDs must be nonempty and unique within a turn", "invalid_tool_call");
           }
-          usedIds.add(request.id);
+          if (typeof name !== "string" || !name.trim() || toolInput === undefined) {
+            if (response.stopReason === "refusal" || response.stopReason === "content_filter") continue;
+            throw new RuntimeError("provider tool call requires a name and input", "invalid_tool_call");
+          }
+          usedIds.add(id);
+          const call: ToolCallRecord = { id, name, input: structuredClone(toolInput), ok: false, status: "not_started", receiptIds: [] };
+          pending.push({ call, toolInput });
         }
-        const pending: ToolCallRecord[] = requested.map((request) => ({
-          id: request.id, name: request.name, input: structuredClone(request.input), ok: false, status: "not_started", receiptIds: [],
-        }));
-        if (trace) for (const call of pending) {
-          const span = trace.child(report.modelCalls.at(-1)?.trace?.spanId);
+        if (trace) for (const { call } of pending) {
+          const span = trace.child(modelCall.trace?.spanId);
           toolSpans.set(call.id, span); call.trace = span.context;
           trace.emit(span, { type: "tool.requested", toolCallId: call.id, toolName: call.name }, () => call.input);
         }
-        report.toolCalls.push(...pending);
+        report.toolCalls.push(...pending.map(({ call }) => call));
         if (pending.length) await checkpoint();
         if (response.stopReason === "refusal") throw new RuntimeError("provider refused the request", "provider_refused");
         if (response.stopReason === "content_filter") throw new RuntimeError("provider filtered the response", "provider_filtered");
-        if (input.structuredOutput && (requested.length || response.stopReason === "tool_use")) throw new RuntimeError("structured output returned a tool call", "unexpected_tool_use");
+        const said = textFrom(response.content);
+        if (input.structuredOutput && (pending.length || response.stopReason === "tool_use")) throw new RuntimeError("structured output returned a tool call", "unexpected_tool_use");
         if (response.stopReason !== "tool_use") {
-          if (requested.length) throw new RuntimeError("provider returned tool calls without a tool-use stop", "unexpected_tool_use");
+          if (pending.length) throw new RuntimeError("provider returned tool calls without a tool-use stop", "unexpected_tool_use");
           if (response.stopReason !== "end_turn" && response.stopReason !== "stop_sequence") throw new RuntimeError(`provider stopped before completing the turn: ${response.stopReason}`, "incomplete_stop");
           if (input.structuredOutput) {
             let value: TValue;
@@ -244,11 +256,12 @@ export class SmallHourRuntime {
             catch (error) {
               if (span) trace?.emit(span, { type: "check.finished", check: "structured_output", verdict: signal.aborted ? "unavailable" : "rejected", durationMs: trace.duration(span) });
               timeout.check();
-              await recordCheck("structured_output", "rejected", ["structured_output_invalid"]);
+              await recordCheck(modelCall, "structured_output", "rejected", ["structured_output_invalid"]);
               throw new RuntimeError("structured output failed validation", "structured_output_invalid", { cause: error });
             }
-            await recordCheck("structured_output", "accepted");
-            return finish({ ...snapshot(report), choice: undefined, status: "structured", value, output: said, accepted: true, issues: [], finishReason: response.stopReason });
+            await recordCheck(modelCall, "structured_output", "accepted");
+            const { choice: _, ...base } = snapshot(report);
+            return finish({ ...base, status: "structured", value, output: said, accepted: true, issues: [], finishReason: response.stopReason });
           }
           if (input.choice && (input.choice.required ?? true) && report.choice === undefined) throw new RuntimeError(`turn ended without required choice ${choiceName}`, "choice_required");
           if (awaitingToolAnswer && !said && report.choice === undefined) throw new RuntimeError("provider ended without answering after a tool result", "missing_tool_answer");
@@ -260,33 +273,32 @@ export class SmallHourRuntime {
             if (span) trace?.emit(span, { type: "check.finished", check: "output", verdict: policy.accepted ? "accepted" : "rejected", durationMs: trace.duration(span) }, () => policy);
           } catch (error) {
             if (span) trace?.emit(span, { type: "check.finished", check: "output", verdict: "unavailable", durationMs: trace.duration(span) });
-            if (!signal.aborted) await recordCheck("output", "unavailable", ["output_policy_failed"]);
+            if (!signal.aborted) await recordCheck(modelCall, "output", "unavailable", ["output_policy_failed"]);
             throw error;
           }
-          await recordCheck("output", policy.accepted ? "accepted" : "rejected", policy.issues ?? []);
+          await recordCheck(modelCall, "output", policy.accepted ? "accepted" : "rejected", policy.issues ?? []);
           return finish({
             ...snapshot(report), status: policy.accepted ? (policy.output ? "reply" : "silence") : "rejected",
             output: policy.output, accepted: policy.accepted, issues: policy.issues ?? [], finishReason: response.stopReason,
           });
         }
-        if (!requested.length) throw new RuntimeError("provider stopped for tool use without a tool call", "missing_tool_call");
+        if (!pending.length) throw new RuntimeError("provider stopped for tool use without a tool call", "missing_tool_call");
         if (hop + 1 >= this.maxHops) throw new RuntimeError("tool hop limit reached before executing another tool", "tool_hop_limit");
         if (report.modelCalls.length >= this.maxModelCalls) throw new RuntimeError("no model call remains to interpret a tool result", "model_call_limit");
         messages.push({ role: "assistant", content: response.content });
         const results: ToolResultBlock[] = [];
 
-        for (const [index, request] of requested.entries()) {
+        for (const { call, toolInput } of pending) {
           timeout.check();
-          const call = pending[index];
           const span = toolSpans.get(call.id);
           try {
             let value: unknown;
             let mode: "read" | "write" = "write";
             try {
-              if (!allowed.has(request.name)) throw new RuntimeError(`tool is not allowed in this turn: ${request.name}`, "tool_not_allowed");
-              if (request.name === choiceName && input.choice) {
+              if (!allowed.has(call.name)) throw new RuntimeError(`tool is not allowed in this turn: ${call.name}`, "tool_not_allowed");
+              if (call.name === choiceName && input.choice) {
                 if (report.choice !== undefined) throw new RuntimeError("choice already made", "choice_already_made");
-                value = await timeout.run(() => input.choice!.parse ? input.choice!.parse(request.input) : request.input as TChoice);
+                value = await timeout.run(() => input.choice!.parse ? input.choice!.parse(toolInput) : toolInput as TChoice);
                 if (value === undefined) throw new RuntimeError("choice cannot be undefined", "choice_invalid");
                 report.choice = structuredClone(value as TChoice);
                 await checkpoint();
@@ -297,16 +309,16 @@ export class SmallHourRuntime {
                 }
                 value = { ok: true, chosen: structuredClone(report.choice) };
               } else {
-                mode = this.tools.mode(request.name);
+                mode = this.tools.mode(call.name);
                 if (input.choice && mode === "write") {
-                  if (report.choice === undefined && input.choice.requiredFirst) throw new RuntimeError(`write tool ${request.name} requires ${choiceName} first`, "choice_required_before_write");
+                  if (report.choice === undefined && input.choice.requiredFirst) throw new RuntimeError(`write tool ${call.name} requires ${choiceName} first`, "choice_required_before_write");
                   if (report.choice !== undefined) {
-                    const authorized = await timeout.run(() => input.choice!.authorizeWrite?.(structuredClone(report.choice!), { name: request.name, input: request.input }, context) ?? false);
-                    if (authorized !== true) throw new RuntimeError(`choice did not authorize write tool ${request.name}`, "choice_write_not_authorized");
+                    const authorized = await timeout.run(() => input.choice!.authorizeWrite?.(structuredClone(report.choice!), { name: call.name, input: toolInput }, context) ?? false);
+                    if (authorized !== true) throw new RuntimeError(`choice did not authorize write tool ${call.name}`, "choice_write_not_authorized");
                   }
                 }
-                value = await timeout.run(() => this.tools.execute(request.name, request.input, {
-                  ...context, toolCallId: request.id,
+                value = await timeout.run(() => this.tools.execute(call.name, toolInput, {
+                  ...context, toolCallId: call.id,
                   ...(span ? { trace: span.context } : {}),
                   recordReceipt: (receiptId) => {
                     if (typeof receiptId !== "string" || !receiptId.trim()) throw new TypeError("receiptId must be a nonempty string");
@@ -325,13 +337,13 @@ export class SmallHourRuntime {
               if (error instanceof RuntimeError && error.code === "checkpoint_failed") throw error;
               call.errorCode = error instanceof RuntimeError && ["tool_not_allowed", "choice_already_made", "choice_invalid",
                 "choice_required_before_write", "choice_write_not_authorized"].includes(error.code) ? error.code : "tool_failed";
-              if (call.status === "unknown" && mode === "write") throw new RuntimeError(`tool ${request.name} may have caused effects`, "tool_outcome_unknown", { cause: error });
-              if ((request.name === choiceName && report.choice !== undefined) || this.options.toolErrorMode === "throw") throw new RuntimeError(`tool ${request.name} failed`, "tool_failed", { cause: error });
-              results.push({ type: "tool_result", toolUseId: request.id, isError: true,
+              if (call.status === "unknown" && mode === "write") throw new RuntimeError(`tool ${call.name} may have caused effects`, "tool_outcome_unknown", { cause: error });
+              if ((call.name === choiceName && report.choice !== undefined) || this.options.toolErrorMode === "throw") throw new RuntimeError(`tool ${call.name} failed`, "tool_failed", { cause: error });
+              results.push({ type: "tool_result", toolUseId: call.id, isError: true,
                 content: await this.toolResult({ error: error instanceof ModelSafeToolError ? error.message : "Tool failed.", code: call.errorCode }, call, context, timeout, trace, span) });
               continue;
             }
-            results.push({ type: "tool_result", toolUseId: request.id, content: await this.toolResult(value, call, context, timeout, trace, span) });
+            results.push({ type: "tool_result", toolUseId: call.id, content: await this.toolResult(value, call, context, timeout, trace, span) });
           } finally { finishTool(call); }
         }
         messages.push({ role: "user", content: results });

@@ -12,7 +12,7 @@ export interface ToolDefinition<TInput = unknown, TResult = unknown> {
 }
 
 export class ToolRegistry {
-  private readonly definitions = new Map<string, ToolDefinition<any, any>>();
+  private readonly definitions = new Map<string, ToolDefinition>();
 
   constructor(definitions: ToolDefinition<any, any>[] = []) {
     for (const definition of definitions) this.register(definition);
@@ -65,8 +65,9 @@ export class ToolRegistry {
     checkAbort(context.signal);
     const definition = this.definitions.get(name);
     if (!definition) throw new Error(`unknown tool: ${name}`);
+    if (input === undefined) throw new TypeError("tool input is required");
     const parsed = definition.parse(input);
-    if (parsed && (typeof parsed === "object" || typeof parsed === "function") && typeof parsed.then === "function") {
+    if (parsed && (typeof parsed === "object" || typeof parsed === "function") && typeof Reflect.get(parsed, "then") === "function") {
       void Promise.resolve(parsed).catch(() => {});
       throw new TypeError("tool argument parser must return synchronously");
     }

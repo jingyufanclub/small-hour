@@ -1,4 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { responseMetadata } from "./http.js";
 import { validateImageMessages } from "../input.js";
 import {
   RuntimeError,
@@ -66,7 +67,7 @@ function stopReason(reason: unknown): ProviderResponse["stopReason"] {
 }
 
 function tokenUsage(message: Anthropic.Message): ProviderResponse["usage"] {
-  if (!message.usage) return undefined;
+  if (!message.usage || typeof message.model !== "string" || !message.model.trim()) return undefined;
   const usage = {
     model: message.model,
     freshInputTokens: message.usage.input_tokens,
@@ -152,9 +153,7 @@ export class AnthropicProvider implements ModelProvider {
       content: genericContent(message.content),
       stopReason: stopReason(message.stop_reason),
       ...(typeof message.stop_reason === "string" && message.stop_reason.trim() ? { nativeStopReason: message.stop_reason } : {}),
-      requestId: message._request_id ?? undefined,
-      responseId: message.id,
-      usage: tokenUsage(message),
+      ...responseMetadata(message._request_id, message.id, tokenUsage(message)),
     };
   }
 
