@@ -214,6 +214,7 @@ export class SmallHourRuntime {
           ...(this.options.modelCalls ? { hooks: this.options.modelCalls } : {}), ...(observer ? { checkpoint } : {}), ...(trace ? { trace } : {}) });
         const { usage } = response;
         if (usage) await timeout.run(() => this.usage.record(usage, context));
+        if (!Array.isArray(response.content)) throw new RuntimeError("provider content must be an array", "invalid_provider_content");
         const usedIds = new Set(report.toolCalls.map((call) => call.id));
         const pending: { call: ToolCallRecord; toolInput: unknown }[] = [];
         for (const block of response.content) {

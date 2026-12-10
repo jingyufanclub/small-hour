@@ -67,7 +67,7 @@ export class ToolRegistry {
     if (!definition) throw new Error(`unknown tool: ${name}`);
     if (input === undefined) throw new TypeError("tool input is required");
     const parsed = definition.parse(input);
-    if (parsed && (typeof parsed === "object" || typeof parsed === "function") && "then" in parsed && typeof parsed.then === "function") {
+    if (parsed && (typeof parsed === "object" || typeof parsed === "function") && typeof Reflect.get(parsed, "then") === "function") {
       void Promise.resolve(parsed).catch(() => {});
       throw new TypeError("tool argument parser must return synchronously");
     }

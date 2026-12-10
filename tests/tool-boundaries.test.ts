@@ -131,6 +131,14 @@ test("a refusal with incomplete tool data keeps its usage and starts no tool", a
   assert.equal(selected.requests.length, 1);
 });
 
+test("an empty content array yields silence while a non-array response cannot", async () => {
+  const empty = model({ stopReason: "end_turn", content: [] });
+  assert.equal((await runtime(empty.provider).turn({ agentId: "app", input: "read" })).status, "silence");
+  const malformed = model({ stopReason: "end_turn", content: "" } as unknown as ProviderResponse);
+  await assert.rejects(runtime(malformed.provider).turn({ agentId: "app", input: "read" }), { code: "invalid_provider_content" });
+  assert.equal(malformed.requests.length, 1);
+});
+
 test("a missing provider text value cannot become accepted silence", async () => {
   const selected = model({ stopReason: "end_turn", content: [{ type: "text" }] } as ProviderResponse);
   await assert.rejects(runtime(selected.provider).turn({ agentId: "app", input: "read" }), { code: "invalid_provider_content" });
@@ -177,7 +185,8 @@ test("recoverable exceptions cannot disclose messages, causes or stacks to the m
 });
 
 test("asynchronous argument parsers cannot start an effect", async () => {
-  for (const parse of [async () => ({}), async () => { throw new Error(secret); }]) {
+  const thenable = new Proxy({}, { get: (_, key) => key === "then" ? (resolve: (value: unknown) => void) => resolve({}) : undefined });
+  for (const parse of [async () => ({}), async () => { throw new Error(secret); }, () => thenable]) {
     const selected = model(tool("write"), text);
     let writes = 0;
     const tools = new ToolRegistry([{ name: "write", description: "Write", inputSchema: {}, parse, execute: () => ++writes }]);
