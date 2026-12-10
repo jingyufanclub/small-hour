@@ -80,6 +80,19 @@ for (const failure of [400, 408, 429, 503, "connection"] as const) {
   });
 }
 
+test("Anthropic counts without a model cannot become billable usage", async () => {
+  const { runtime } = transport([{ status: 200, requestId: "req-no-model", body: {
+    id: "msg-11", type: "message", role: "assistant",
+    content: [{ type: "text", text: "done" }], stop_reason: "end_turn",
+    usage: { input_tokens: 12, output_tokens: 8 },
+  } }]);
+  const result = await runtime.turn({ agentId: "a", input: "go" });
+  assert.equal(result.status, "reply");
+  assert.equal(result.modelCalls[0]?.requestId, "req-no-model");
+  assert.equal(result.modelCalls[0]?.usage, undefined);
+  assert.deepEqual(result.usage, []);
+});
+
 test("a provider response without usage remains a known response with unknown cost", async () => {
   const { runtime } = transport([{ status: 200, requestId: "req-no-usage", body: {
     id: "msg-10", type: "message", role: "assistant", model: "test-model",

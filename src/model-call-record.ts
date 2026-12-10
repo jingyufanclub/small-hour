@@ -14,6 +14,8 @@ export function readModelCallAdmission(call: {
   return "denied";
 }
 
+export function readModelCallStop(call: { status: "responded"; stop: { reason: unknown; nativeReason?: unknown } }): ProviderStop;
+export function readModelCallStop(call: { status?: unknown; stop?: unknown }): ProviderStop | undefined;
 export function readModelCallStop(call: { status?: unknown; stop?: unknown }): ProviderStop | undefined {
   if (call.stop === undefined) return undefined;
   if (call.status !== "responded" || !call.stop || typeof call.stop !== "object" || Array.isArray(call.stop)) {

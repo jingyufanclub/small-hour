@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 import { RuntimeError, type AssistantBlock, type ModelProvider, type ProviderMessage, type ProviderRequest, type ProviderResponse } from "../types.js";
 import { validateImageMessages } from "../input.js";
-import { array, HttpProviderError, httpFailureInfo, invalidResponse, isObject, isRetryableHttpError, object, opaquePayload, string, tokenUsage } from "./http.js";
+import { array, HttpProviderError, httpFailureInfo, invalidResponse, isObject, isRetryableHttpError, object, opaquePayload, responseMetadata, string, tokenUsage } from "./http.js";
 
 export interface OpenAIProviderOptions {
   model: string;
@@ -78,7 +78,7 @@ function decode(data: Record<string, unknown>, requestId?: string): ProviderResp
     else if (content.some((block) => block.type === "tool_use")) stopReason = "tool_use";
     else if (visibleMessage) stopReason = "end_turn";
   }
-  return { content, stopReason, requestId, responseId: typeof data.id === "string" && data.id.trim() ? data.id : undefined, usage: tokenUsage(data.model, usage.input_tokens, usage.output_tokens, usage.input_tokens_details) };
+  return { content, stopReason, ...responseMetadata(requestId, data.id, tokenUsage(data.model, usage.input_tokens, usage.output_tokens, usage.input_tokens_details)) };
 }
 
 export class OpenAIProvider implements ModelProvider {

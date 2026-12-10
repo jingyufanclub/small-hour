@@ -261,7 +261,7 @@ export class RuntimeError extends Error {
   constructor(message: string, readonly code: string, options?: ErrorOptions & { report?: TurnReport }) {
     super(message, options);
     this.name = "RuntimeError";
-    this.report = options?.report;
+    if (options?.report !== undefined) this.report = options.report;
   }
 }
 

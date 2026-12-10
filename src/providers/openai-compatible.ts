@@ -1,6 +1,6 @@
 import { RuntimeError, type AssistantBlock, type ModelProvider, type ProviderMessage, type ProviderRequest, type ProviderResponse } from "../types.js";
 import { validateImageMessages } from "../input.js";
-import { array, endpoint, httpFailureInfo, invalidResponse, isObject, isRetryableHttpError, object, opaquePayload, postJson, string, tokenUsage } from "./http.js";
+import { array, endpoint, httpFailureInfo, invalidResponse, isObject, isRetryableHttpError, object, opaquePayload, postJson, responseMetadata, string, tokenUsage } from "./http.js";
 
 export interface OpenAICompatibleProviderOptions {
   model: string;
@@ -76,7 +76,7 @@ function decode(data: Record<string, unknown>, requestId?: string): ProviderResp
     else if (choice.finish_reason === "tool_calls") stopReason = "tool_use";
     else if (choice.finish_reason === "stop" && typeof message.content === "string") stopReason = "end_turn";
   }
-  return { content, stopReason, requestId, responseId: typeof data.id === "string" && data.id.trim() ? data.id : undefined, usage: tokenUsage(data.model, usage.prompt_tokens, usage.completion_tokens, usage.prompt_tokens_details) };
+  return { content, stopReason, ...responseMetadata(requestId, data.id, tokenUsage(data.model, usage.prompt_tokens, usage.completion_tokens, usage.prompt_tokens_details)) };
 }
 
 export class OpenAICompatibleProvider implements ModelProvider {

@@ -14,7 +14,7 @@ export async function completeModelCall(
   context: TurnContext,
   report: TurnReport,
   options: { retry: RetryPolicy; maxModelCalls: number; hooks?: ModelCallHooks; deadline: TurnDeadline; checkpoint?: () => Promise<void>; trace?: TurnTrace },
-): Promise<ProviderResponse> {
+): Promise<{ response: ProviderResponse; call: ModelCallRecord }> {
   const { signal } = context;
   const { deadline } = options;
   try {
@@ -22,10 +22,12 @@ export async function completeModelCall(
       deadline.check();
       if (report.modelCalls.length >= options.maxModelCalls) throw new RuntimeError("model call limit reached", "model_call_limit");
       const trace = options.trace, span = trace?.child(), startedAt = performance.now();
+      const model = provider.model;
       const callContext: ModelCallContext = {
-        ...context, callId: randomUUID(), provider: provider.name, model: provider.model,
+        ...context, callId: randomUUID(), provider: provider.name,
+        ...(model === undefined ? {} : { model }),
         attempt: report.modelCalls.length + 1, hop: report.hops,
-        maxTokens: request.maxTokens, thinking: request.thinking,
+        maxTokens: request.maxTokens, ...(request.thinking ? { thinking: request.thinking } : {}),
         ...(span ? { trace: span.context } : {}),
       };
       let call: ModelCallRecord = {
@@ -35,7 +37,7 @@ export async function completeModelCall(
       };
       let failure: unknown;
       if (span) trace?.emit(span, { type: "model.started", callId: call.callId, provider: call.provider,
-        model: callContext.model, attempt: call.attempt, hop: call.hop });
+        ...(model === undefined ? {} : { model }), attempt: call.attempt, hop: call.hop });
       try {
         const callIndex = report.modelCalls.length;
         report.modelCalls.push(call);
@@ -88,13 +90,14 @@ export async function completeModelCall(
               });
               deadline.check();
             }
-            return provider.complete(span && trace ? { ...request, trace: trace.provider(span) } : request);
+            const observer = span && trace?.provider(span);
+            return provider.complete(observer ? { ...request, trace: observer } : request);
           });
         } catch (error) {
           deadline.check();
           const info = provider.failureInfo?.(error);
           call.status = info?.status ?? "unknown";
-          call.requestId = info?.requestId;
+          if (info?.requestId !== undefined) call.requestId = info.requestId;
           await options.checkpoint?.();
           await record({ errorCode: "provider_failed", durationMs: Math.max(0, performance.now() - startedAt) });
           if (options.hooks?.record) {
@@ -106,7 +109,7 @@ export async function completeModelCall(
         if (span) trace?.emit(span, { type: "model.response", format: "runtime" }, () => response);
         call = { ...call, status: "responded" };
         report.modelCalls[callIndex] = call;
-        call.requestId = response.requestId;
+        if (response.requestId !== undefined) call.requestId = response.requestId;
         if (response.responseId !== undefined) call.responseId = response.responseId;
         if (response.usage) {
           call.usage = { ...response.usage };
@@ -121,7 +124,7 @@ export async function completeModelCall(
         await record({ response, durationMs: Math.max(0, performance.now() - startedAt) });
         if (options.hooks?.record) await options.checkpoint?.();
         if (invalidStop) throw new RuntimeError("provider returned invalid stop evidence", "invalid_provider_stop", { cause: invalidStop });
-        return response;
+        return { response, call };
       } catch (error) { failure = error; throw error; }
       finally {
         if (span && trace) {
