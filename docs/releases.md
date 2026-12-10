@@ -1,9 +1,9 @@
 # Install and upgrade
 
-Requires Node.js 26.10+ with ESM imports. Install the built [0.18.1 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.18.1):
+Requires Node.js 26.10+ with ESM imports. Install the built [0.18.2 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.18.2):
 
 ```sh
-npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.18.1/small-hour-0.18.1.tgz
+npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.18.2/small-hour-0.18.2.tgz
 ```
 
 Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Releases include `SHA256SUMS`.
