@@ -20,7 +20,7 @@ export function canonicalJson(value: unknown, ancestors = new Set<object>()): st
     if (keys.some(key => typeof key !== "string")) throw new TypeError("JSON object keys must be strings");
     return `{${(keys as string[]).sort().map(key => {
       const property = descriptors[key];
-      if (!property.enumerable || !("value" in property)) throw new TypeError("Expected JSON object entries");
+      if (!property || !property.enumerable || !("value" in property)) throw new TypeError("Expected JSON object entries");
       return `${JSON.stringify(key)}:${canonicalJson(property.value, ancestors)}`;
     }).join(",")}}`;
   } finally {

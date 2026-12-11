@@ -178,6 +178,26 @@ test("older checkpoints without stop evidence remain readable without inventing 
   assert.equal(requests.length, 1);
 });
 
+test("replay requires evidence that the final model call responded", async t => {
+  const app = fixture(t);
+  const { runtime, requests } = transport([message("end_turn", [{ type: "text", text: "Complete." }])]);
+  const first = await app.steps.run(request, runtime, input);
+  const call = first.result.modelCalls.at(-1);
+  assert.ok(call);
+  const row = app.db.prepare("SELECT report_json, result_json FROM small_hour_model_steps").get();
+  assert.ok(row);
+  const report = JSON.parse(String(row.report_json)), result = JSON.parse(String(row.result_json));
+  const interrupted = { callId: call.callId, provider: call.provider, attempt: call.attempt, hop: call.hop,
+    status: "unknown", accounting: "unrecorded" };
+  for (const damage of [{ modelCalls: [] }, { modelCalls: [interrupted] }, { hops: call.hop + 1 }]) {
+    app.db.prepare("UPDATE small_hour_model_steps SET report_json = ?, result_json = ?")
+      .run(JSON.stringify({ ...report, ...damage }), JSON.stringify({ ...result, ...damage }));
+    await assert.rejects(app.steps.run(request, runtime, input), { code: "invalid_checkpoint" });
+    assert.throws(() => app.steps.inspect(request), { code: "invalid_checkpoint" });
+  }
+  assert.equal(requests.length, 1);
+});
+
 test("malformed or contradictory saved stop evidence cannot release a result", async t => {
   const { steps, db } = fixture(t);
   const { runtime, requests } = transport([message("end_turn", [{ type: "text", text: "Complete." }])]);

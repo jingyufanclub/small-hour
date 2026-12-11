@@ -37,7 +37,7 @@ export class ModelStepError extends Error {
     message: string, options?: ErrorOptions & { state?: ModelStepState }) {
     super(message, options);
     this.name = "ModelStepError";
-    this.state = options?.state;
+    if (options?.state !== undefined) this.state = options.state;
   }
   readonly state?: ModelStepState;
 }
@@ -111,10 +111,13 @@ function prepare(input: AnyInput) {
   }
   const selected = JSON.parse(contract) as AnyInput;
   if (input.trace !== undefined) selected.trace = readTraceInput(input.trace);
-  selected.signal = input.signal;
-  if (input.choice) selected.choice = { ...selected.choice!, parse: input.choice.parse,
-    authorizeWrite: input.choice.authorizeWrite, onChoice: input.choice.onChoice };
-  if (input.structuredOutput) selected.structuredOutput = { ...selected.structuredOutput!, parse: input.structuredOutput.parse };
+  if (input.signal !== undefined) selected.signal = input.signal;
+  if (selected.choice && input.choice) {
+    if (input.choice.parse !== undefined) selected.choice.parse = input.choice.parse;
+    if (input.choice.authorizeWrite !== undefined) selected.choice.authorizeWrite = input.choice.authorizeWrite;
+    if (input.choice.onChoice !== undefined) selected.choice.onChoice = input.choice.onChoice;
+  }
+  if (selected.structuredOutput && input.structuredOutput) selected.structuredOutput.parse = input.structuredOutput.parse;
   return { contract, selected };
 }
 
@@ -164,7 +167,7 @@ function validateResult(json: string, input: AnyInput, code: "invalid_result" | 
 
 function admissionOnly(attempt: Pick<ModelStepAttempt, "status" | "errorCode" | "report">): boolean {
   return attempt.status === "failed" && attempt.errorCode === "model_call_denied" && attempt.report.modelCalls.length === 1
-    && attempt.report.modelCalls[0].admission === "denied" && attempt.report.toolCalls.length === 0;
+    && attempt.report.modelCalls[0]?.admission === "denied" && attempt.report.toolCalls.length === 0;
 }
 export function isAdmissionPause(state: ModelStepState): boolean {
   return state.recovery?.admissionDenials === "pause" && state.status === "failed" && admissionOnly(state);
@@ -191,7 +194,7 @@ function preservedReport(previous: TurnReport, next: TurnReport): TurnReport {
     || previous.toolCalls.length > next.toolCalls.length) throw new TypeError("Attempt progress lost previously saved work");
   for (const [index, old] of previous.modelCalls.entries()) {
     const current = merged.modelCalls[index];
-    if (old.callId !== current.callId || old.provider !== current.provider || old.attempt !== current.attempt || old.hop !== current.hop) {
+    if (!current || old.callId !== current.callId || old.provider !== current.provider || old.attempt !== current.attempt || old.hop !== current.hop) {
       throw new TypeError("Attempt progress changed a provider call identity");
     }
     if (old.admission === "denied" && current.admission !== "denied") throw new TypeError("Attempt progress changed an admission refusal");
