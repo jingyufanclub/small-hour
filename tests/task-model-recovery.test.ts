@@ -75,6 +75,25 @@ test("authorized composition recovery reuses the committed action and stages onl
   assert.equal(calls, 2);
 });
 
+test("a missing predecessor receipt stops recovery before another claim or effect", async t => {
+  const f = fixture(t); let calls = 0;
+  const workflow = definition(runtime({ name: "fixture", async complete() {
+    calls++; return { content: [], stopReason: "max_tokens" };
+  } }));
+  const first = f.open(workflow); first.runner.enqueue(task, schedule);
+  const stopped = await first.runner.run(task);
+  assert.ok(stopped);
+  const selected = decision(stopped);
+  first.db.prepare("DELETE FROM small_hour_operation_receipts WHERE id = 'save'").run();
+  first.close();
+  const { runner, db } = f.open(workflow);
+  await assert.rejects(runner.retryModel(task, selected), { code: "invalid_task" });
+  assert.throws(() => runner.inspect(task), { code: "invalid_task" });
+  assert.equal(db.prepare("SELECT attempts FROM small_hour_tasks").get()?.attempts, stopped.attempts);
+  assert.equal(db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
+  assert.equal(calls, 1);
+});
+
 test("a standalone structured selection recovers without reselecting an accepted ID", async t => {
   const f = fixture(t); let calls = 0, parses = 0;
   const model = runtime({ name: "fixture", capabilities: { structuredOutput: true }, async complete() {

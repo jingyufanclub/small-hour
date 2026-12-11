@@ -155,7 +155,8 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       for (const step of workflow.steps) if (step.kind === "delivery" && (typeof step.sink.send !== "function"
         || (step.sink.reconcile !== undefined && typeof step.sink.reconcile !== "function") || workflow.retry)) throw new TypeError("Delivery retries require sink evidence");
       return { ...workflow, steps: workflow.steps.map(step => step.kind === "delivery" ? { ...step, sink: {
-        idempotency: step.sink.idempotency, send: step.sink.send.bind(step.sink), reconcile: step.sink.reconcile?.bind(step.sink),
+        idempotency: step.sink.idempotency, send: step.sink.send.bind(step.sink),
+        ...(step.sink.reconcile && { reconcile: step.sink.reconcile.bind(step.sink) }),
       } } : step.kind === "model" && step.recovery !== undefined ? { ...step, recovery: readModelRecoveryContract(step.recovery) } : { ...step }) };
     });
     this.operations = new SqliteOperationStore(database, { now: this.now }); this.models = new SqliteModelStepStore(database, { now: this.now });
@@ -354,9 +355,11 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     }
     const workflow = this.definition(claimed);
     const results = new Map<string, unknown>();
-    let stepId = workflow.steps[0].id, stopped: TaskStopped | undefined;
+    const first = workflow.steps[0];
+    if (!first) throw new TaskError("invalid_task", "A workflow requires ordered steps.");
+    let stepId = first.id, stopped: TaskStopped | undefined;
     const context = (): TaskContext => ({ task: identity(claimed), stepId,
-      results: structuredClone(Object.fromEntries(results)), signal: options.signal, assertActive });
+      results: structuredClone(Object.fromEntries(results)), ...(options.signal && { signal: options.signal }), assertActive });
     const assertActive = () => {
       try {
         this.active(claimed);
@@ -371,8 +374,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         this.active(claimed);
       } catch (error) { if (error instanceof TaskStopped) stopped = error; throw error; }
     };
-    const deliveryStep = workflow.steps[0];
-    if (deliveryStep.kind === "delivery") return this.dispatchDelivery(claimed, deliveryStep.sink, assertActive, options.signal);
+    if (first.kind === "delivery") return this.dispatchDelivery(claimed, first.sink, assertActive, options.signal);
     for (const step of workflow.steps) {
       if (step.kind === "delivery") throw new TaskError("invalid_task", "Unexpected delivery step");
       stepId = step.id;
@@ -399,18 +401,18 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           if (!existing || recovering) assertActive();
           const prepared = sync(step.prepare(context()));
           const signal = options.signal && prepared.input.signal ? AbortSignal.any([options.signal, prepared.input.signal]) : options.signal ?? prepared.input.signal;
-          const input = { ...prepared.input, signal };
-          const guard = { assertActive, recovery: step.recovery };
+          const input = signal ? { ...prepared.input, signal } : prepared.input;
+          const guard = { assertActive, ...(step.recovery && { recovery: step.recovery }) };
           let saved;
           if (recovery && recovering) {
             const { stepId: _stepId, ...decision } = recovery;
             saved = input.structuredOutput
-              ? await this.models.recover(request, prepared.runtime, input as StructuredTurnInput<unknown>, decision, guard)
-              : await this.models.recover(request, prepared.runtime, input as TurnInput, decision, guard);
+              ? await this.models.recover(request, prepared.runtime, input, decision, guard)
+              : await this.models.recover(request, prepared.runtime, input, decision, guard);
           } else {
             saved = input.structuredOutput
-              ? await this.models.run(request, prepared.runtime, input as StructuredTurnInput<unknown>, guard)
-              : await this.models.run(request, prepared.runtime, input as TurnInput, guard);
+              ? await this.models.run(request, prepared.runtime, input, guard)
+              : await this.models.run(request, prepared.runtime, input, guard);
           }
           result = saved.result;
           if (saved.result.status === "rejected") return this.finish(claimed, "rejected", "model_output_rejected");
@@ -460,7 +462,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
   async retryDelivery(key: Key, options: { signal?: AbortSignal } = {}): Promise<TaskRunResult | undefined> {
     if (options.signal?.aborted) return undefined;
     const task = this.required(key), workflow = this.definition(task), step = workflow.steps[0];
-    if (step.kind !== "delivery") throw new TaskError("invalid_request", "Only fixed-output delivery tasks support delivery recovery.");
+    if (step?.kind !== "delivery") throw new TaskError("invalid_request", "Only fixed-output delivery tasks support delivery recovery.");
     if (task.status !== "uncertain") return this.inspect(task);
     const state = this.deliveries.inspect(task);
     if (state.status === "uncertain" && (conflictingDeliveryReceipts(state.attempts) || (step.sink.idempotency === "none" && !step.sink.reconcile))) return this.inspect(task);
@@ -471,7 +473,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
   recordDeliveryOutcome(key: Key, record: { attemptId: string; outcome: DeliveryOutcome }): TaskState {
     this.transaction(() => {
       const task = this.required(key);
-      if (task.plan[0].kind !== "delivery") throw new TaskError("invalid_request", "This task does not deliver a fixed output.");
+      if (task.plan[0]?.kind !== "delivery") throw new TaskError("invalid_request", "This task does not deliver a fixed output.");
       this.deliveries.record(task, record.attemptId, record.outcome);
     });
     return this.inspect(key)!;
@@ -487,7 +489,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       if (state.status === "rejected") return this.finish(task, "rejected", state.reason);
       return this.finish(task, "uncertain", state.status === "uncertain" ? state.reason : "delivery_unresolved");
     };
-    const context = { idempotencyKey: deliveryKey(task), signal, assertActive };
+    const context = { idempotencyKey: deliveryKey(task), ...(signal && { signal }), assertActive };
     try {
       if (acceptedDelivery(state) || state.status === "rejected") return finish();
       assertActive();
@@ -557,7 +559,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (step.model.checkpoint !== recovery.checkpoint) throw new TaskError("task_changed", "Model recovery requires the current inspected checkpoint.");
       }
       if (task.attempts - task.admissionPauses >= task.maxAttempts) {
-        const delivery = task.plan[0].kind === "delivery" ? this.deliveries.inspect(task) : undefined;
+        const delivery = task.plan[0]?.kind === "delivery" ? this.deliveries.inspect(task) : undefined;
         const delivered = delivery && acceptedDelivery(delivery);
         const uncertain = delivery ? delivery.status === "uncertain" : ["running", "uncertain", "paused"].includes(task.status);
         const status = delivered ? (task.cancellationReason ? "cancelled" : "completed") : uncertain ? "uncertain" : "failed";

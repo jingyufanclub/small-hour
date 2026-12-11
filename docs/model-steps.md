@@ -19,7 +19,7 @@ Include revisions for instructions, context sources, provider settings, validato
 
 The store commits a started record before loading context or calling the model. During execution, it saves available progress: call IDs, stop reasons, usage/accounting state, accepted choices, tool outcomes, and receipt references.
 
-Completion saves the full result, including reply, silence, structured, or rejected status. A saved rejection remains a rejection.
+Completion saves the full result, including reply, silence, structured, or rejected status. Replay requires a response record for the final hop. Older records may omit its stop reason. The charge may still need reconciliation. A saved rejection remains a rejection.
 
 Explicit input, including image bytes, is stored. Retrieved memory and provider-native conversation history are not automatically copied. Your app controls [access and retention](security.md).
 

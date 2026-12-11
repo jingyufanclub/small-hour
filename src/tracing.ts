@@ -102,7 +102,7 @@ function jsonData(value: unknown, parents = new Set<object>()): unknown {
   try {
     const result: Record<string, unknown> | unknown[] = array ? [] : Object.create(null);
     if (array) {
-      for (let index = 0; index < fields.length.value; index++) {
+      for (let index = 0; index < value.length; index++) {
         const field = fields[String(index)];
         if (field && !Object.hasOwn(field, "value")) throw new TypeError("content contains an accessor");
         (result as unknown[]).push(jsonData(field?.value, parents));

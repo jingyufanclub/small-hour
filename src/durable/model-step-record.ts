@@ -86,8 +86,9 @@ export function readResult(value: unknown): SavedTurn {
   const issues = list(row.issues);
   requireValue(typeof row.output === "string" && issues.every(issue => typeof issue === "string"));
   requireValue(row.finishReason === "end_turn" || row.finishReason === "stop_sequence");
-  const finalStop = report.modelCalls.at(-1)?.stop;
-  requireValue(finalStop === undefined || finalStop.reason === row.finishReason);
+  const finalCall = report.modelCalls.at(-1);
+  requireValue(finalCall?.status === "responded" && finalCall.hop === report.hops);
+  requireValue(finalCall.stop === undefined || finalCall.stop.reason === row.finishReason);
   if (row.status === "structured") {
     requireValue(row.accepted === true && issues.length === 0 && "value" in row);
     requireValue(report.choice === undefined && report.toolCalls.length === 0);
