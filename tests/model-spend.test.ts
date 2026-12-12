@@ -58,6 +58,7 @@ test("concurrent jobs share one ceiling and every provider call sees its committ
   finally { release(); }
   const result = await first;
   assert.equal(calls, 1);
+  assert.ok(result.modelCalls[0]);
   assert.equal(app.spend.inspect(result.modelCalls[0].callId)?.status, "accepted");
   assert.equal(other.spend.inspectBudget(scope).totalAmount, 3);
 });
@@ -100,6 +101,7 @@ test("timeout after submission survives reopen and needs explicit evidence befor
   const result = await runtime(recovered.spend, provider).turn(input);
   assert.equal(calls, 2);
   assert.equal(recovered.spend.inspect(callId)?.status, "rejected");
+  assert.ok(result.modelCalls[0]);
   assert.equal(recovered.spend.inspect(result.modelCalls[0].callId)?.status, "accepted");
   assert.equal(recovered.spend.inspectBudget(scope).acceptedAmount, 3);
   assert.equal(recovered.spend.inspectBudget(scope).totalAmount, 3);
@@ -164,7 +166,8 @@ test("an accounting write failure stops the tool loop and preserves usage for la
   const request = { scope: "workflow-a", id: "step-1", kind: "process", version: "1", input: {} };
   await assert.rejects(steps.run(request, model, { ...input, allowedTools: ["save"] }), { code: "model_call_accounting_failed" });
   assert.equal(calls, 1); assert.equal(effects, 0);
-  const report = steps.inspect(request)!.report;
+  const report = steps.inspect(request)?.report;
+  assert.ok(report?.modelCalls[0]);
   assert.deepEqual(report.modelCalls[0].usage, usage);
   assert.equal(report.modelCalls[0].accounting, "unrecorded");
   assert.equal(spend.inspectBudget(scope).reservedAmount, 10);
@@ -189,7 +192,7 @@ test("completed model-step replay neither dispatches nor charges again and the n
 
 test("scopes remain isolated and changing a limit does not erase recorded or uncertain spending", async t => {
   const { spend } = fixture(t); let calls = 0;
-  const provider: ModelProvider = { name: "fixture", async complete() { calls++; return { ...response, usage: undefined }; } };
+  const provider: ModelProvider = { name: "fixture", async complete() { calls++; return { content: response.content, stopReason: response.stopReason }; } };
   await runtime(spend, provider).turn(input);
   await runtime(spend, provider, { modelCalls: spend.hooks(policy(10, 10, "app-b:period-1")) }).turn(input);
   await assert.rejects(runtime(spend, provider, { modelCalls: spend.hooks(policy(5, 1)) }).turn(input), { code: "model_call_denied" });
@@ -235,6 +238,7 @@ test("output rejection and provider refusal do not refund a measured call", asyn
   const rejected = await runtime(spend, { name: "fixture", async complete() { return response; } },
     { outputPolicy: { apply: () => ({ accepted: false, output: "", issues: ["invalid_fact"] }) } }).turn(input);
   assert.equal(rejected.status, "rejected");
+  assert.ok(rejected.modelCalls[0]);
   assert.equal(spend.inspect(rejected.modelCalls[0].callId)?.status, "accepted");
   await assert.rejects(runtime(spend, { name: "fixture", async complete() { return { ...response, stopReason: "refusal" }; } },
     { modelCalls: spend.hooks(policy(20)) }).turn(input), { code: "provider_refused" });
@@ -285,6 +289,7 @@ test("the persisted price quote owns settlement and duplicate accounting cannot 
 test("older spending records without stop evidence survive reopen without a new charge or invented reason", async t => {
   const app = fixture(t); let calls = 0;
   const result = await runtime(app.spend, { name: "fixture", async complete() { calls++; return response; } }).turn(input);
+  assert.ok(result.modelCalls[0]);
   const callId = result.modelCalls[0].callId;
   const saved = JSON.parse(String(app.db.prepare("SELECT provider_result FROM model_calls WHERE call_id = ?").get(callId)?.provider_result));
   assert.deepEqual(saved.stop, { reason: "end_turn" });
@@ -356,7 +361,9 @@ test("corrupt persisted amounts fail closed before the next provider attempt", a
   const result = await runtime(spend, provider).turn(input);
   db.exec("PRAGMA ignore_check_constraints = ON");
   db.prepare("UPDATE model_calls SET charged_amount = -3").run();
-  assert.throws(() => spend.inspect(result.modelCalls[0].callId), { code: "invalid_record" });
+  const call = result.modelCalls[0];
+  assert.ok(call);
+  assert.throws(() => spend.inspect(call.callId), { code: "invalid_record" });
   await assert.rejects(runtime(spend, provider).turn(input), { code: "model_call_admission_failed" });
   assert.equal(calls, 1);
 });

@@ -30,8 +30,9 @@ function fixture(t: TestContext, options: {
     db.exec("CREATE TABLE IF NOT EXISTS effects (id TEXT PRIMARY KEY, body TEXT NOT NULL)");
     const spend = new SqliteModelCallStore(db); spend.initialize();
     const hooks = spend.hooks({ quote: () => ({ scope: "budget", limit, amount: 10, pricing: { revision: 1 } }), charge: () => 2 });
-    const runtime = new SmallHourRuntime({ provider: { name: "fixture", isRetryable: () => true, failureInfo: options.failureInfo,
-      complete: request => { calls++; assert.equal(request.messages[0].content, '{"itemId":"item-7"}'); return complete(request); } },
+    const runtime = new SmallHourRuntime({ provider: { name: "fixture", isRetryable: () => true,
+      ...(options.failureInfo ? { failureInfo: options.failureInfo } : {}),
+      complete: request => { calls++; assert.equal(request.messages[0]?.content, '{"itemId":"item-7"}'); return complete(request); } },
       persona: new StaticPersonaSource("Use supplied facts."), memory: new EmptyMemorySource(),
       modelCalls: options.hooks?.(hooks) ?? hooks, retry: { attempts: options.transportAttempts ?? 1, delayMs: () => 0 } });
     const workflow: TaskWorkflow<DatabaseSync> = { kind: task.kind, version: task.version,
@@ -54,6 +55,11 @@ function fixture(t: TestContext, options: {
   return { open, setLimit: (value: number) => { limit = value; }, setAllowed: (value: boolean) => { allowed = value; },
     advance: (value: number) => { now = value; }, respond: (value: ModelProvider["complete"]) => { complete = value; }, calls: () => calls };
 }
+function firstCall(state: TaskState) {
+  const call = state.steps[1]?.model?.report.modelCalls[0];
+  assert.ok(call);
+  return call;
+}
 function decision(state: TaskState) {
   const step = state.steps.find(step => step.kind === "model" && step.status === "unresolved");
   assert.ok(step?.model);
@@ -69,7 +75,7 @@ test("repeated budget refusals preserve the saved task and both retry allowances
     assert.equal(state.status, "paused"); assert.equal(state.reason, "model_admission_denied");
     assert.equal(state.attempts, count); assert.equal(state.admissionPauses, count);
     assert.equal(f.calls(), 0); assert.equal(await app.runner.run(task), undefined);
-    const call = state.steps[1].model!.report.modelCalls[0]; callIds.push(call.callId);
+    const call = firstCall(state); callIds.push(call.callId);
     assert.equal(call.admission, "denied"); assert.equal(app.spend.inspect(call.callId)?.status, "denied");
     if (count === 6) {
       const { error: _, ...saved } = state;
@@ -81,7 +87,7 @@ test("repeated budget refusals preserve the saved task and both retry allowances
   const done = (await app.runner.retryModel(task, decision(state)))!;
   assert.equal(done.status, "completed"); assert.equal(done.attempts - done.admissionPauses, 1);
   assert.equal(f.calls(), 1); assert.equal(new Set(callIds).size, 12);
-  assert.equal(done.steps[1].model!.attempts.length, 13);
+  assert.equal(done.steps[1]?.model?.attempts.length, 13);
   for (const callId of callIds) assert.equal(app.spend.inspect(callId)?.status, "denied");
   assert.deepEqual(app.db.prepare("SELECT * FROM effects ORDER BY id").all().map(row => ({ ...row })), [
     { id: "reply/input", body: "prepared" }, { id: "reply/output", body: "Saved item-7." },
@@ -108,7 +114,7 @@ for (const prior of ["unknown", "charged"] as const) {
     app.runner.enqueue(task, schedule);
     let state = (await app.runner.run(task))!;
     assert.equal(state.status, "uncertain");
-    const oldCall = state.steps[1].model!.report.modelCalls[0];
+    const oldCall = firstCall(state);
     const oldSpend = app.spend.inspect(oldCall.callId);
     f.setLimit(0);
     for (let i = 0; i < 4; i++) {
@@ -132,7 +138,7 @@ test("a refusal after a dispatched transport retry does not credit the model or 
   app.runner.enqueue(task, schedule);
   let state = (await app.runner.run(task))!;
   assert.equal(state.status, "uncertain"); assert.equal(state.admissionPauses, 0);
-  assert.deepEqual(state.steps[1].model!.report.modelCalls.map(call => call.status), ["unknown", "not_started"]);
+  assert.deepEqual(state.steps[1]?.model?.report.modelCalls.map(call => call.status), ["unknown", "not_started"]);
   f.setLimit(100); state = (await app.runner.retryModel(task, decision(state)))!;
   assert.equal(state.status, "uncertain"); assert.equal(f.calls(), 1);
   assert.equal(app.spend.inspectBudget("budget").unknownAmount, 10);
@@ -143,7 +149,7 @@ test("an admission exception is not a proven refusal", async t => {
   app.runner.enqueue(task, { ...schedule, maxAttempts: 1 });
   const state = (await app.runner.run(task))!;
   assert.equal(state.status, "uncertain"); assert.equal(state.admissionPauses, 0);
-  assert.equal(state.steps[1].model!.report.modelCalls[0].admission, undefined);
+  assert.equal(firstCall(state).admission, undefined);
   assert.equal((await app.runner.retryModel(task, decision(state)))?.reason, "attempt_limit");
   assert.equal(f.calls(), 0);
 });
@@ -172,7 +178,7 @@ test("a provider rejection consumes an attempt even when its charge is zero", as
   app.runner.enqueue(task, { ...schedule, maxAttempts: 1 });
   const state = (await app.runner.run(task))!;
   assert.equal(state.status, "uncertain"); assert.equal(state.admissionPauses, 0);
-  assert.equal(state.steps[1].model!.report.modelCalls[0].admission, undefined);
+  assert.equal(firstCall(state).admission, undefined);
   assert.equal((await app.runner.retryModel(task, decision(state)))?.reason, "attempt_limit");
   assert.equal(f.calls(), 1); assert.equal(app.spend.inspectBudget("budget").totalAmount, 0);
 });
@@ -182,7 +188,7 @@ test("an invalid admission return does not create refusal evidence", async t => 
   app.runner.enqueue(task, schedule);
   const state = (await app.runner.run(task))!;
   assert.equal(state.status, "uncertain"); assert.equal(state.admissionPauses, 0);
-  assert.equal(state.steps[1].model!.report.modelCalls[0].admission, undefined); assert.equal(f.calls(), 0);
+  assert.equal(firstCall(state).admission, undefined); assert.equal(f.calls(), 0);
 });
 
 test("failed spending admission storage neither dispatches nor credits a pause", async t => {
@@ -223,6 +229,7 @@ test("the admission counter upgrade joins setup rollback and preserves old task 
 test("contradictory refusal evidence and unsupported pause credits fail before re-entry", async t => {
   const f = fixture(t), app = f.open(); app.runner.enqueue(task, schedule);
   const paused = (await app.runner.run(task))!;
+  assert.ok(paused.steps[1]?.kind === "model");
   const model = paused.steps[1].request;
   app.db.prepare("UPDATE small_hour_model_steps SET report_json = json_set(report_json, '$.report.modelCalls[0].status', 'unknown') WHERE scope = ? AND id = ?")
     .run(model.scope, model.id);
@@ -285,12 +292,15 @@ test("a late admission refusal cannot credit or replace the worker that recovere
   assert.equal(uncertain.status, "uncertain"); f.setLimit(10);
   const completed = (await b.runner.retryModel(task, decision(uncertain)))!;
   assert.equal(completed.status, "completed"); assert.equal(f.calls(), 1);
+  assert.ok(completed.steps[1]?.kind === "model" && completed.steps[1].status === "completed");
   const accepted = completed.steps[1].result;
   release.resolve(); await stale;
   const final = b.runner.inspect(task)!;
   assert.equal(final.status, "completed"); assert.equal(final.admissionPauses, 0);
+  assert.ok(final.steps[1]?.kind === "model" && final.steps[1].status === "completed");
   assert.deepEqual(final.steps[1].result, accepted); assert.equal(f.calls(), 1);
-  const late = final.steps[1].model!.attempts[0];
+  const late = final.steps[1].model.attempts[0];
+  assert.ok(late?.report.modelCalls[0]);
   assert.equal(late.status, "superseded"); assert.equal(late.report.modelCalls[0].admission, "denied");
   assert.equal(b.spend.inspect(late.report.modelCalls[0].callId)?.status, "denied");
   assert.equal(b.spend.inspectBudget("budget").totalAmount, 2);
@@ -318,7 +328,7 @@ test("a missing final model checkpoint cannot restore an attempt allowance", asy
     BEGIN SELECT RAISE(ABORT, 'failed checkpoint unavailable'); END`);
   const state = (await app.runner.run(task))!;
   assert.equal(state.status, "uncertain"); assert.equal(state.admissionPauses, 0); assert.equal(f.calls(), 0);
-  assert.equal(state.steps[1].model!.status, "started");
+  assert.equal(state.steps[1]?.model?.status, "started");
 });
 
 test("a rejected task pause write cannot partially credit the claim", async t => {
@@ -328,7 +338,7 @@ test("a rejected task pause write cannot partially credit the claim", async t =>
   await assert.rejects(app.runner.run(task), /pause unavailable/);
   const state = app.runner.inspect(task)!;
   assert.equal(state.status, "running"); assert.equal(state.admissionPauses, 0); assert.equal(state.attempts, 1);
-  assert.equal(state.steps[1].model!.status, "failed"); assert.equal(f.calls(), 0);
+  assert.equal(state.steps[1]?.model?.status, "failed"); assert.equal(f.calls(), 0);
 });
 
 test("accepted output survives a later local failure after resuming from budget pause", async t => {
@@ -338,9 +348,11 @@ test("accepted output survives a later local failure after resuming from budget 
     BEGIN SELECT RAISE(ABORT, 'output unavailable'); END`);
   const deferred = (await app.runner.retryModel(task, decision(paused)))!;
   assert.equal(deferred.status, "deferred"); assert.equal(f.calls(), 1);
-  const result = deferred.steps[1].model!.status === "completed" && deferred.steps[1].model!.result;
+  const model = deferred.steps[1]?.model;
+  assert.ok(model?.status === "completed");
+  assert.equal(model.result.output, "Saved item-7.");
   app.db.exec("DROP TRIGGER reject_output"); app.close();
   const reopened = f.open(), done = (await reopened.runner.run(task))!;
-  assert.equal(done.status, "completed"); assert.deepEqual(done.steps[1].result, result); assert.equal(f.calls(), 1);
+  assert.equal(done.status, "completed"); assert.deepEqual(done.steps[1]?.result, model.result); assert.equal(f.calls(), 1);
   assert.equal(reopened.db.prepare("SELECT body FROM effects WHERE id = 'reply/output'").get()?.body, "Saved item-7.");
 });
