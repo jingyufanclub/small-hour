@@ -61,6 +61,7 @@ test("OpenAI sends app context and exact schema in a stateless Responses request
     } });
   assert.equal(requests.length, 1);
   const request = requests[0];
+  assert.ok(request);
   assert.equal(request.url, "https://api.openai.com/v1/responses");
   assert.equal(new Headers(request.options.headers).get("authorization"), "Bearer test-key");
   assert.equal(request.body.instructions, "Use the supplied IDs.");
@@ -75,6 +76,7 @@ test("OpenAI sends app context and exact schema in a stateless Responses request
   assert.equal(request.body.tools, undefined);
   assert.deepEqual(result.value, value);
   assert.equal(result.accepted, true);
+  assert.ok(result.modelCalls[0]);
   assert.equal(result.modelCalls[0].requestId, "request-1");
   assert.equal(result.modelCalls[0].responseId, "response-1");
   assert.deepEqual(result.modelCalls[0].stop, { reason: "end_turn" });
@@ -97,11 +99,14 @@ test("OpenAI preserves native reasoning, phases, and tool call IDs through a rea
     .turn({ allowedTools: ["lookup"], agentId: "router", input: "Read item-7." });
   assert.equal(reads, 1);
   assert.equal(result.output, "Available.");
+  assert.ok(requests[0]);
   assert.equal(requests[0].body.tools[0].type, "function");
   assert.equal(requests[0].body.tools[0].strict, true);
   assert.deepEqual(requests[0].body.tools[0].parameters, lookupSchema);
+  assert.ok(requests[1]);
   assert.deepEqual(requests[1].body.input.slice(1, 1 + native.length), native);
   assert.deepEqual(requests[1].body.input.at(-1), { type: "function_call_output", call_id: "call-7", output: '{"id":"item-7","available":true}' });
+  assert.ok(result.toolCalls[0]);
   assert.equal(result.toolCalls[0].id, "call-7");
   assert.deepEqual(result.modelCalls.map(call => call.stop), [{ reason: "tool_use" }, { reason: "end_turn" }]);
 });
@@ -111,6 +116,7 @@ test("local compatibility preserves native history and sends no implicit cloud c
   process.env.OPENAI_API_KEY = "cloud-key-must-not-reach-local-server";
   t.after(() => { if (previousKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previousKey; });
   const first = completion(null, [{ type: "function", id: "local-call", function: { name: "lookup", arguments: '{"id":"item-7"}' } }]);
+  assert.ok(first.choices[0]);
   const native = { ...first.choices[0].message, reasoning_content: "Inspect the selected item before answering." };
   first.choices[0].message = native;
   const { fetch, requests } = transport([first, completion("Available.")]);
@@ -123,12 +129,14 @@ test("local compatibility preserves native history and sends no implicit cloud c
   assert.equal(result.status, "reply");
   assert.equal(reads, 1);
   assert.equal(requests.length, 2);
+  assert.ok(requests[0]);
   assert.equal(requests[0].url, "http://127.0.0.1:11434/v1/chat/completions");
   assert.equal(new Headers(requests[0].options.headers).has("authorization"), false);
   assert.equal(requests[0].body.max_tokens, 512);
   assert.equal(requests[0].body.stream, false);
   assert.equal(requests[0].body.tools[0].function.name, "lookup");
   assert.equal(requests[0].body.tools[0].function.strict, true);
+  assert.ok(requests[1]);
   assert.deepEqual(requests[1].body.messages.at(-1), { role: "tool", tool_call_id: "local-call", content: '{"id":"item-7","available":true}' });
   assert.deepEqual(requests[1].body.messages.at(-2), native);
   assert.deepEqual(result.modelCalls.map(call => call.stop), [{ reason: "tool_use" }, { reason: "end_turn" }]);
@@ -141,6 +149,7 @@ test("local structured output requires explicit capability and retains host vali
     parse: (value) => { assert.deepEqual(value, { selectedId: "item-7" }); return value; },
   } });
   assert.equal(result.status, "structured");
+  assert.ok(requests[0]);
   assert.deepEqual(requests[0].body.response_format, { type: "json_schema", json_schema: { name: "small_hour_result", strict: true, schema } });
   assert.equal(requests[0].body.tools, undefined);
 });
@@ -226,6 +235,7 @@ for (const protocol of ["responses", "chat"] as const) {
     const denied = transport([{ error: "busy" }], [429]);
     const report = await failure(runtime(make(denied.fetch), { maxModelCalls: 1, retry: { attempts: 3, delayMs: () => 0 } }).turn({ agentId: "a", input: "go" }), "model_call_limit");
     assert.equal(denied.requests.length, 1);
+    assert.ok(report.modelCalls[0]);
     assert.equal(report.modelCalls[0].requestId, "request-1");
   });
 
@@ -248,11 +258,13 @@ for (const protocol of ["responses", "chat"] as const) {
       const input = { agentId: "a", input: "go", allowedTools: kind === "withheld tool" ? [] : ["write"] };
       if (kind === "withheld tool") {
         const result = await runtime(make(fetch), { tools }).turn(input);
+        assert.ok(result.toolCalls[0]);
         assert.equal(result.toolCalls[0].status, "not_started");
       } else {
         const pending = runtime(make(fetch), { tools, retry: { attempts: 3, delayMs: () => 0 } }).turn(input);
         if (kind === "refusal" || kind === "filter") {
           const report = await failure(pending, kind === "refusal" ? "provider_refused" : "provider_filtered");
+          assert.ok(report.modelCalls[0]);
           assert.deepEqual(report.modelCalls[0].stop, { reason: kind === "refusal" ? "refusal" : "content_filter" });
         }
         else await assert.rejects(pending, RuntimeError);
@@ -280,6 +292,7 @@ for (const protocol of ["responses", "chat"] as const) {
         : app.turn(input), "incomplete_stop");
       assert.equal(acceptedOutputHandlers, 0);
       assert.equal(requests.length, 1);
+      assert.ok(report.modelCalls[0]);
       assert.equal(report.modelCalls[0].status, "responded");
       assert.deepEqual(report.modelCalls[0].stop, { reason: "max_tokens" });
       assert.equal(report.modelCalls[0].requestId, "request-1");
@@ -300,6 +313,7 @@ for (const protocol of ["responses", "chat"] as const) {
     };
     const report = await failure(runtime(make(fetch)).turn({ agentId: "a", input: "go", signal: controller.signal }), "turn_aborted");
     assert.equal(calls, 1); assert.equal(aborted, true);
+    assert.ok(report.modelCalls[0]);
     assert.equal(report.modelCalls[0].status, "unknown");
   });
 
@@ -307,6 +321,7 @@ for (const protocol of ["responses", "chat"] as const) {
     for (const usage of [undefined, "invalid metadata", { input_tokens: -1, prompt_tokens: -1, output_tokens: 5, completion_tokens: 5 }]) {
       const missing = transport([{ ...success(), usage }]);
       const result = await runtime(make(missing.fetch)).turn({ agentId: "a", input: "go" });
+      assert.ok(result.modelCalls[0]);
       assert.equal(result.modelCalls[0].status, "responded");
       assert.equal(result.modelCalls[0].requestId, "request-1");
       assert.deepEqual(result.usage, []);
@@ -314,6 +329,7 @@ for (const protocol of ["responses", "chat"] as const) {
     const denied = transport([{ error: "credential rejected" }], [401]);
     const report = await failure(runtime(make(denied.fetch), { retry: { attempts: 3, delayMs: () => 0 } }).turn({ agentId: "a", input: "go" }), "provider_failed");
     assert.equal(denied.requests.length, 1);
+    assert.ok(report.modelCalls[0]);
     assert.equal(report.modelCalls[0].status, "rejected");
     assert.equal(report.modelCalls[0].requestId, "request-1");
   });
@@ -323,7 +339,7 @@ for (const protocol of ["responses", "compatible"] as const) {
   test(`${protocol} preserves sampling settings in dispatched work and provider evidence`, async () => {
     for (const temperature of [undefined, 0, 0.9]) {
       const http = transport([protocol === "responses" ? response([message('{"selectedId":"item-7"}')]) : completion('{"selectedId":"item-7"}')]);
-      const settings = { model: "test-model", apiKey: "fixture", temperature, fetch: http.fetch };
+      const settings = { model: "test-model", apiKey: "fixture", ...(temperature === undefined ? {} : { temperature }), fetch: http.fetch };
       const provider = protocol === "responses" ? new OpenAIProvider(settings)
         : new OpenAICompatibleProvider({ ...settings, baseURL: "http://127.0.0.1:12345/v1", capabilities: { structuredOutput: true } });
       settings.temperature = 0.7;
@@ -333,6 +349,7 @@ for (const protocol of ["responses", "compatible"] as const) {
         trace: { context: { traceId: "1".repeat(32), spanId: "2".repeat(16) }, request: body => { traces.push(body); }, response: () => {} } });
       assert.equal(result.stopReason, "end_turn");
       assert.equal(http.requests.length, 1);
+      assert.ok(http.requests[0]);
       assert.equal(http.requests[0].body.temperature, temperature);
       assert.equal(Object.hasOwn(http.requests[0].body, "temperature"), temperature !== undefined);
       assert.deepEqual(traces, [http.requests[0].body]);

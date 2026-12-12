@@ -40,8 +40,14 @@ function fixture(t: TestContext) {
   return { open, path, requests, advance: (time: number) => { now = time; }, incomplete: (value: boolean) => { incomplete = value; } };
 }
 
+function suppliedInput(request: ProviderRequest): unknown {
+  const content = request.messages[0]?.content;
+  assert.ok(typeof content === "string");
+  return JSON.parse(content);
+}
+
 function decision(state: TaskState) {
-  const model = state.steps[0].model; assert.ok(model);
+  const model = state.steps[0]?.model; assert.ok(model);
   return { stepId: "compose", action: "retry" as const, checkpoint: model.checkpoint,
     reason: "Application permits recovery", evidence: { policy: 1 } };
 }
@@ -61,7 +67,8 @@ test("accepted input survives another writer before the first model checkpoint",
   first.db.exec("DROP TRIGGER interrupt_checkpoint"); first.close(); f.advance(201);
   const reopened = f.open(), completed = await reopened.runner.run(task);
   assert.equal(completed?.status, "completed"); assert.equal(f.requests.length, 1);
-  assert.deepEqual(JSON.parse(String(f.requests[0].messages[0].content)), task.input);
+  assert.ok(f.requests[0]);
+  assert.deepEqual(suppliedInput(f.requests[0]), task.input);
   assert.match(String(mutationError), immutable);
   assert.deepEqual(completed.input, task.input);
   assert.deepEqual(reopened.db.prepare("SELECT * FROM effects").all().map(row => ({ ...row })), [{ id: task.id, body: "Saved answer." }]);
@@ -74,7 +81,7 @@ test("explicit model recovery retains the accepted input after an attempted rewr
   first.close(); f.incomplete(false);
   const reopened = f.open(), completed = await reopened.runner.retryModel(task, decision(stopped));
   assert.equal(completed?.status, "completed");
-  assert.deepEqual(f.requests.map(request => JSON.parse(String(request.messages[0].content))), [task.input, task.input]);
+  assert.deepEqual(f.requests.map(suppliedInput), [task.input, task.input]);
   assert.equal(reopened.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
 });
 
@@ -82,7 +89,7 @@ for (const [column, replacement] of [
   ["scope", "another-app"], ["id", "another-task"], ["kind", "another-workflow"], ["version", "2"],
   ["input_json", canonicalJson(rewritten)], ["plan_json", canonicalJson([{ id: "other", kind: "local" }])],
   ["schedule_json", canonicalJson({ ...timing, maxAttempts: 100 })], ["concurrency_scope", "independent"],
-]) {
+] as const) {
   test(`a SQL rewrite cannot change accepted ${column} or partially advance the task`, t => {
     const app = fixture(t).open(), queued = app.runner.enqueue(task, timing);
     assert.throws(() => app.db.prepare(`UPDATE small_hour_tasks SET ${column} = ?, due_at = 900 WHERE scope = ? AND id = ?`)
@@ -94,8 +101,9 @@ for (const [column, replacement] of [
 for (const conflict of ["ON CONFLICT(scope, id) DO UPDATE SET input_json = excluded.input_json", "REPLACE"]) {
   test(`${conflict === "REPLACE" ? "replacement" : "upsert"} cannot change the accepted task contract`, t => {
     const app = fixture(t).open(), queued = app.runner.enqueue(task, timing);
-    const row = app.db.prepare("SELECT * FROM small_hour_tasks").get()!;
-    const columns = Object.keys(row), values = columns.map(column => column === "input_json" ? canonicalJson(rewritten) : row[column]);
+    const row = app.db.prepare("SELECT * FROM small_hour_tasks").get();
+    assert.ok(row);
+    const columns = Object.keys(row), values = Object.entries(row).map(([column, value]) => column === "input_json" ? canonicalJson(rewritten) : value);
     const sql = `INSERT ${conflict === "REPLACE" ? "OR REPLACE " : ""}INTO small_hour_tasks (${columns.join(",")})
       VALUES (${columns.map(() => "?").join(",")}) ${conflict === "REPLACE" ? "" : conflict}`;
     assert.throws(() => app.db.prepare(sql).run(...values), immutable);

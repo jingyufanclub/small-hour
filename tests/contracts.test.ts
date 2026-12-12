@@ -65,12 +65,14 @@ test("each turn uses fresh host memory without inheriting prior tool exchanges",
 
   await shared.turn({ allowedTools: ["lookup"], agentId: "wardrobe", turnId: "find", input: "Find my coat." });
   assert.deepEqual(original, [{ role: "user", content: "Available item: coat-1" }]);
+  assert.ok(calls[1]);
   assert.deepEqual(calls[1].messages.at(-1), { role: "user", content: [
     { type: "tool_result", toolUseId: "lookup-0", content: '{"itemId":"coat-1","location":"studio"}' },
   ] });
 
   selected = [{ role: "user", content: "Available item: boots-2" }];
   await shared.turn({ allowedTools: ["lookup"], agentId: "wardrobe", turnId: "replace", input: "What is available now?" });
+  assert.ok(calls[2]);
   assert.deepEqual(calls[2].messages, [
     { role: "user", content: "Available item: boots-2" },
     { role: "user", content: "What is available now?" },
@@ -78,6 +80,7 @@ test("each turn uses fresh host memory without inheriting prior tool exchanges",
 
   selected = [];
   await shared.turn({ allowedTools: ["lookup"], agentId: "wardrobe", turnId: "empty", input: "Start with no saved context." });
+  assert.ok(calls[3]);
   assert.deepEqual(calls[3].messages, [{ role: "user", content: "Start with no saved context." }]);
   assert.deepEqual(loads, [
     { agentId: "wardrobe", turnId: "find", input: "Find my coat." },
@@ -151,6 +154,7 @@ test("deadline covers output and usage callbacks without returning success", asy
     const report = await pending;
     await callback.release();
     assert.deepEqual(report.usage, [usage]);
+    assert.ok(report.modelCalls[0]);
     assert.equal(report.modelCalls[0].status, "responded");
     assert.equal(calls.length, 1);
   });
@@ -174,7 +178,9 @@ test("choice callback timeout preserves the decision and starts no following wri
   assert.deepEqual(report.choice, { selectedId: "item-7" });
   assert.equal(writes, 0);
   assert.equal(calls.length, 1);
+  assert.ok(report.toolCalls[0]);
   assert.equal(report.toolCalls[0].status, "unknown");
+  assert.ok(report.toolCalls[1]);
   assert.equal(report.toolCalls[1].status, "not_started");
 });
 
@@ -195,7 +201,9 @@ test("authorization timeout never starts the authorized operation", async (t) =>
   assert.equal(writes, 0);
   assert.equal(calls.length, 1);
   assert.deepEqual(report.choice, { selectedId: "item-7" });
+  assert.ok(report.toolCalls[0]);
   assert.equal(report.toolCalls[0].status, "completed");
+  assert.ok(report.toolCalls[1]);
   assert.equal(report.toolCalls[1].status, "not_started");
 });
 
@@ -214,10 +222,12 @@ test("a later provider failure retains completed effects, receipts, choice, and 
   assert.equal(calls.length, 2);
   assert.equal(report.agentId, "agent-1"); assert.equal(report.turnId, "turn-1");
   assert.deepEqual(report.choice, { id: "selected-9" });
+  assert.ok(report.toolCalls[1]);
   assert.equal(report.toolCalls[1].status, "completed");
   assert.deepEqual(report.toolCalls[1].receiptIds, ["receipt-42"]);
   assert.deepEqual(report.usage, [usage]);
   assert.deepEqual(report.modelCalls.map((call) => call.status), ["responded", "unknown"]);
+  assert.ok(report.modelCalls[0]);
   assert.equal(report.modelCalls[0].requestId, "request-1");
 });
 
@@ -235,8 +245,10 @@ test("cancellation during a tool reports uncertainty and prevents subsequent too
   await callback.entered;
   clock.tick(5);
   const report = await pending;
+  assert.ok(report.toolCalls[0]);
   assert.equal(report.toolCalls[0].status, "unknown");
   assert.deepEqual(report.toolCalls[0].receiptIds, ["committed-before-wait"]);
+  assert.ok(report.toolCalls[1]);
   assert.equal(report.toolCalls[1].status, "not_started");
   await callback.release();
   assert.deepEqual(report.toolCalls[0].receiptIds, ["committed-before-wait"]);
@@ -257,7 +269,9 @@ test("a completed choice with no final text does not return earlier tool-call pr
 test("duplicate provider call IDs are rejected before any effect in that batch", async () => {
   let writes = 0;
   const response = use("write", "write");
-  if (response.content[1].type === "tool_use") response.content[1].id = "write-0";
+  const duplicate = response.content[1];
+  assert.ok(duplicate?.type === "tool_use");
+  duplicate.id = "write-0";
   const { provider } = scripted([response, text()]);
   const tools = new ToolRegistry([{ name: "write", description: "write", inputSchema: {}, parse: parseObject, execute: () => ++writes }]);
   await failure(runtime(provider, { tools }).turn({ allowedTools: ["write"], agentId: "a", input: "go" }), "invalid_tool_call");
@@ -290,6 +304,7 @@ test("synchronous callbacks that overrun the deadline cannot return success", as
   } } }).turn({ agentId: "a", input: "go" }), "turn_aborted");
   assert.equal(entered, true);
   assert.equal(calls.length, 1);
+  assert.ok(report.modelCalls[0]);
   assert.equal(report.modelCalls[0].status, "responded");
 });
 
@@ -300,6 +315,7 @@ test("structured mode forwards decoded JSON and the schema without offering tool
     schema, parse: (value) => { assert.deepEqual(value, { selectedId: "id-9" }); return value as { selectedId: string }; },
   } });
   assert.equal(result.status, "structured"); assert.equal(result.value.selectedId, "id-9");
+  assert.ok(calls[0]);
   assert.equal(calls.length, 1); assert.deepEqual(calls[0].tools, []);
   assert.deepEqual(calls[0].outputSchema, schema);
 });
@@ -347,6 +363,7 @@ test("denied admission and failed accounting cannot trigger a provider retry", a
       modelCalls: stage === "admit" ? { admit: () => false } : { record: () => { throw new Error("ledger unavailable"); } },
     }).turn({ agentId: "a", input: "go" }), stage === "admit" ? "model_call_denied" : "model_call_accounting_failed");
     assert.equal(calls.length, stage === "admit" ? 0 : 1);
+    assert.ok(report.modelCalls[0]);
     assert.equal(report.modelCalls[0].status, stage === "admit" ? "not_started" : "responded");
     assert.equal(report.modelCalls[0].accounting, "unrecorded");
     if (stage === "record") assert.deepEqual(report.usage, [usage]);
@@ -368,6 +385,7 @@ test("model admission and accounting obey the turn deadline", async (t) => {
     const report = await pending;
     await callback.release();
     assert.equal(calls.length, stage === "admit" ? 0 : 1);
+    assert.ok(report.modelCalls[0]);
     assert.equal(report.modelCalls[0].status, stage === "admit" ? "not_started" : "responded");
     assert.equal(report.modelCalls[0].accounting, "unrecorded");
     assert.deepEqual(report.usage, stage === "admit" ? [] : [usage]);
@@ -381,6 +399,7 @@ test("oversized results stop without hiding a completed write or sending a previ
   } }]);
   const report = await failure(runtime(provider, { tools, maxToolResultCharacters: 120 })
     .turn({ allowedTools: ["write"], agentId: "a", input: "go" }), "tool_result_too_large");
+  assert.ok(report.toolCalls[0]);
   assert.equal(calls.length, 1); assert.equal(report.toolCalls[0].status, "completed");
   assert.deepEqual(report.toolCalls[0].receiptIds, ["saved-1"]);
 });
@@ -397,6 +416,7 @@ test("the overflow hook receives the full result and its replacement reaches the
     toolResultOverflow: value => { received.push(value); return compacted; },
   }).turn({ allowedTools: ["read"], agentId: "a", input: "go" });
   assert.deepEqual(received, [original]);
+  assert.ok(calls[1]);
   assert.deepEqual(calls[1].messages.at(-1), { role: "user", content: [
     { type: "tool_result", toolUseId: "read-0", content: '{"selectedId":"exact-7"}' },
   ] });
@@ -423,6 +443,7 @@ test("result encoding failures preserve the completed effect and prevent more ca
     }
     const report = await pending;
     await callback.release();
+    assert.ok(report.toolCalls[0]);
     assert.equal(calls.length, 1); assert.equal(report.toolCalls[0].status, "completed");
     assert.deepEqual(report.toolCalls[0].receiptIds, ["saved-7"]);
   });
@@ -433,7 +454,8 @@ test("concurrent turns isolate context, results, receipts, and usage attribution
   const recorded: Array<{ agentId: string; turnId: string; outputTokens: number }> = [];
   const provider: ModelProvider = { name: "concurrent", async complete(request) {
     calls.push({ ...structuredClone({ ...request, signal: undefined }), signal: request.signal });
-    const input = request.messages[1].content as string;
+    const input = request.messages[1]?.content;
+    assert.ok(typeof input === "string");
     if (request.messages.length > 2) return { ...text(input), usage: { ...usage, outputTokens: input === "first" ? 3 : 7 } };
     return use("save");
   } };
@@ -453,15 +475,18 @@ test("concurrent turns isolate context, results, receipts, and usage attribution
   for (const result of results) {
     assert.equal(result.output, result.agentId);
     assert.equal(result.turnId, `${result.agentId}-turn`);
+    assert.ok(result.toolCalls[0]);
     assert.deepEqual(result.toolCalls[0].receiptIds, [`${result.agentId}-receipt`]);
     assert.deepEqual(result.modelCalls.map((call) => call.attempt), [1, 2]);
-    const ownCalls = calls.filter((call) => call.messages[1].content === result.agentId);
+    const ownCalls = calls.filter((call) => call.messages[1]?.content === result.agentId);
     assert.equal(ownCalls.length, 2);
     const initial: ProviderMessage[] = [
       { role: "user", content: `${result.agentId} private context` },
       { role: "user", content: result.agentId },
     ];
+    assert.ok(ownCalls[0]);
     assert.deepEqual(ownCalls[0].messages, initial);
+    assert.ok(ownCalls[1]);
     assert.deepEqual(ownCalls[1].messages, [...initial,
       { role: "assistant", content: use("save").content },
       { role: "user", content: [{ type: "tool_result", toolUseId: "save-0", content: JSON.stringify({ agentId: result.agentId }) }] },

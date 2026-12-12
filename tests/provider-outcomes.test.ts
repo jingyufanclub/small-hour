@@ -62,7 +62,9 @@ for (const stop of stops) {
     const { runtime, requests } = transport([message(stop.native)], { modelCalls: {
       admit: hooks.admit,
       record: async (call, context) => {
-        checkpointStops.push(app.steps.inspect(request)?.report.modelCalls[0].stop);
+        const saved = app.steps.inspect(request)?.report.modelCalls[0];
+        assert.ok(saved);
+        checkpointStops.push(saved.stop);
         records.push(structuredClone(call));
         await hooks.record!(call, context);
       },
@@ -70,15 +72,19 @@ for (const stop of stops) {
     await assert.rejects(app.steps.run(request, runtime, input), (error: unknown) => {
       assert.ok(error instanceof RuntimeError && error.report);
       assert.equal(error.code, stop.error);
+      assert.ok(error.report.modelCalls[0]);
       assert.deepEqual(error.report.modelCalls[0].stop, { reason: stop.reason, nativeReason: stop.native });
       assert.equal(error.report.modelCalls[0].status, "responded");
       return true;
     });
     const before = app.steps.inspect(request)!;
+    assert.ok(before.report.modelCalls[0]);
     const callId = before.report.modelCalls[0].callId;
     assert.deepEqual(checkpointStops, [{ reason: stop.reason, nativeReason: stop.native }]);
+    assert.ok(records[0]);
     assert.deepEqual(records[0].stop, before.report.modelCalls[0].stop);
     assert.equal(before.report.modelCalls[0].requestId, "request-1");
+    assert.ok(before.report.usage[0]);
     assert.equal(before.report.usage[0].freshInputTokens, 12);
     assert.doesNotMatch(String(app.db.prepare("SELECT report_json FROM small_hour_model_steps").get()?.report_json), /private partial prose/);
     app.close();
@@ -101,7 +107,9 @@ for (const stop of stops) {
     await assert.rejects(steps.run(request, runtime, input));
     const state = steps.inspect(request)!;
     assert.equal(state.status, "failed");
+    assert.ok(state.report.modelCalls[0]);
     assert.deepEqual(state.report.modelCalls[0].stop, { reason: stop.reason, nativeReason: stop.native });
+    assert.ok(state.report.toolCalls[0]);
     assert.equal(state.report.toolCalls[0].status, "not_started");
     assert.equal(effects, 0); assert.equal(accepted, 0); assert.equal(requests.length, 1);
   });
@@ -114,7 +122,8 @@ test("known stop evidence survives missing usage and an accounting failure", asy
   });
   await assert.rejects(app.steps.run(request, runtime, input), { code: "model_call_accounting_failed" });
   app.close();
-  const call = app.open().steps.inspect(request)!.report.modelCalls[0];
+  const call = app.open().steps.inspect(request)?.report.modelCalls[0];
+  assert.ok(call);
   assert.equal(call.status, "responded");
   assert.equal(call.usage, undefined); assert.equal(call.accounting, "unrecorded");
   assert.deepEqual(call.stop, { reason: "context_limit", nativeReason: "model_context_window_exceeded" });
@@ -137,6 +146,7 @@ test("a completed local receipt remains intact when the following provider call 
   });
   await assert.rejects(app.steps.run(request, runtime, input), { code: "incomplete_stop" });
   const before = app.steps.inspect(request)!;
+  assert.ok(before.report.toolCalls[0]);
   assert.equal(before.report.toolCalls[0].status, "completed");
   assert.equal(before.report.toolCalls[0].receiptIds.length, 1);
   assert.deepEqual(before.report.modelCalls.map(call => call.stop?.reason), ["tool_use", "context_limit"]);
@@ -157,6 +167,7 @@ test("normal tool continuation and final output retain detached stop evidence on
   const first = await app.steps.run(request, runtime, input);
   assert.deepEqual(first.result.modelCalls.map(call => call.stop?.reason), ["tool_use", "end_turn"]);
   assert.equal(first.result.output, "Saved item-7.");
+  assert.ok(requests[1]);
   assert.equal(requests[1].messages.at(-1).content[0].tool_use_id, "tool-1");
   app.close();
   const replay = await app.open().steps.run(request, runtime, input);
@@ -167,14 +178,19 @@ test("older checkpoints without stop evidence remain readable without inventing 
   const { steps, db } = fixture(t);
   const { runtime, requests } = transport([message("stop_sequence", [{ type: "text", text: "Complete." }])]);
   const first = await steps.run(request, runtime, input);
+  assert.ok(first.result.modelCalls[0]);
   assert.deepEqual(first.result.modelCalls[0].stop, { reason: "stop_sequence", nativeReason: "stop_sequence" });
   for (const column of ["report_json", "result_json"]) {
     const saved = JSON.parse(String(db.prepare(`SELECT ${column} FROM small_hour_model_steps`).get()?.[column]));
     delete saved.modelCalls[0].stop;
     db.prepare(`UPDATE small_hour_model_steps SET ${column} = ?`).run(JSON.stringify(saved));
   }
-  assert.equal(steps.inspect(request)!.report.modelCalls[0].stop, undefined);
-  assert.equal((await steps.run(request, runtime, input)).result.modelCalls[0].stop, undefined);
+  const saved = steps.inspect(request)?.report.modelCalls[0];
+  assert.ok(saved);
+  assert.equal(saved.stop, undefined);
+  const replay = await steps.run(request, runtime, input);
+  assert.ok(replay.result.modelCalls[0]);
+  assert.equal(replay.result.modelCalls[0].stop, undefined);
   assert.equal(requests.length, 1);
 });
 
@@ -228,7 +244,9 @@ test("a refused response without usage preserves the full spending reservation",
     charge: () => assert.fail("missing usage cannot be priced") });
   const { runtime, requests } = transport([message("refusal", undefined, null)], { modelCalls: hooks });
   await assert.rejects(app.steps.run(request, runtime, input), { code: "provider_refused" });
-  const callId = app.steps.inspect(request)!.report.modelCalls[0].callId;
+  const call = app.steps.inspect(request)?.report.modelCalls[0];
+  assert.ok(call);
+  const callId = call.callId;
   app.close();
   const reopened = app.open();
   assert.equal(reopened.spend.inspect(callId)?.status, "unknown");
@@ -252,6 +270,7 @@ test("observer mutations cannot replace the recorded provider outcome", async ()
   const result = await runtime.turn(input, { checkpoint: report => {
     for (const call of report.modelCalls) if (call.stop) call.stop.reason = "unknown";
   } });
+  assert.ok(result.modelCalls[0]);
   assert.deepEqual(result.modelCalls[0].stop, { reason: "end_turn", nativeReason: "end_turn" });
 });
 
@@ -270,7 +289,8 @@ test("invalid custom-provider stop metadata preserves usage before stopping acce
   });
   await assert.rejects(steps.run(request, runtime, { ...input, allowedTools: [] }), { code: "invalid_provider_stop" });
   assert.equal(calls, 1); assert.equal(accepted, 0);
+  assert.ok(records[0]);
   assert.equal(records[0].status, "responded"); assert.equal(records[0].usage?.outputTokens, 8);
   assert.equal(records[0].stop, undefined);
-  assert.equal(steps.inspect(request)!.report.usage[0].freshInputTokens, 12);
+  assert.equal(steps.inspect(request)?.report.usage[0]?.freshInputTokens, 12);
 });

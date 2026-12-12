@@ -92,6 +92,7 @@ for (const protocol of ["anthropic", "responses"] as const) {
       assert.deepEqual(inputs[1].at(-1), { type: "function_call_output", call_id: "call-7", output: '{"recordId":"item-7","available":true}' });
     }
     assert.equal(result.status, "reply");
+    assert.ok(result.toolCalls[0]);
     assert.equal(result.toolCalls[0].id, "call-7");
     assert.deepEqual(result.modelCalls.map(call => call.stop), protocol === "anthropic"
       ? [{ reason: "tool_use", nativeReason: "tool_use" }, { reason: "end_turn", nativeReason: "end_turn" }]
@@ -141,6 +142,7 @@ test("Responses separates tool results from adjacent ordered multimodal user con
   const blocks = [...content, { type: "tool_result", toolUseId: "call-9", content: "Recorded." }, png,
     { type: "text", text: "Read this after the result." }];
   await provider.complete(request(blocks));
+  assert.ok(requests[0]);
   assert.deepEqual(requests[0].body.input, [
     { role: "user", content: wireContent("responses") },
     { type: "function_call_output", call_id: "call-9", output: "Recorded." },
@@ -153,6 +155,7 @@ test("Responses preserves the wire shape of existing text-only user blocks", asy
   const { provider, requests } = transport("responses", [responsesResponse()]);
   await provider.complete(request([{ type: "text", text: "First fact." }, { type: "text", text: "Second fact." },
     { type: "tool_result", toolUseId: "call-9", content: "Recorded." }, { type: "text", text: "After the result." }]));
+  assert.ok(requests[0]);
   assert.deepEqual(requests[0].body.input, [
     { role: "user", content: "First fact." },
     { role: "user", content: "Second fact." },

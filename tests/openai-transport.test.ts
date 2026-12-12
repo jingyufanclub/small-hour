@@ -67,7 +67,7 @@ test("OpenAI malformed HTTP responses retain request evidence without retries or
     ["non-object response", "[]"],
     ["malformed output", '{"status":"completed","output":"wrong shape"}'],
     ["invalid native message", '{"object":"response","status":"completed","output":[null]}'],
-  ]) await t.test(name, async t => {
+  ] as const) await t.test(name, async t => {
     const { fetch, requests } = await endpoint(t, (request, reply) => {
       request.resume(); reply.writeHead(200, { "content-type": "application/json", "x-request-id": "malformed-7" }); reply.end(body);
     });
@@ -78,6 +78,7 @@ test("OpenAI malformed HTTP responses retain request evidence without retries or
         assert.equal(error.code, "provider_failed");
         assert.equal(error.message.includes(body), false);
         assert.equal(error.report.modelCalls.length, 1);
+        assert.ok(error.report.modelCalls[0]);
         assert.equal(error.report.modelCalls[0].requestId, "malformed-7");
         assert.equal(error.report.modelCalls[0].status, "unknown");
         return true;
@@ -99,6 +100,7 @@ test("OpenAI configuration ignores unrelated endpoint and account environment de
   });
   const result = await runtime(fetch).turn({ agentId: "reader", input: "Read the supplied facts." });
   assert.equal(result.status, "reply");
+  assert.ok(requests[0]);
   assert.equal(requests[0].url, "https://api.openai.com/v1/responses");
 });
 
@@ -110,6 +112,7 @@ test("OpenAI permanent HTTP failures retain status and ID without exposing the p
   await assert.rejects(runtime(fetch).turn({ agentId: "reader", input: "Read the supplied facts." }), error => {
     assert.ok(error instanceof RuntimeError && error.report);
     assert.equal(error.message.includes("private provider detail"), false);
+    assert.ok(error.report.modelCalls[0]);
     assert.equal(error.report.modelCalls[0].requestId, "rejected-7");
     assert.equal(error.report.modelCalls[0].status, "rejected");
     return true;
@@ -126,6 +129,7 @@ test("OpenAI records a received rejection even when the error body never finishe
     .turn({ agentId: "reader", input: "Read the supplied facts." }), error => {
       assert.ok(error instanceof RuntimeError && error.report);
       assert.equal(error.code, "provider_failed");
+      assert.ok(error.report.modelCalls[0]);
       assert.equal(error.report.modelCalls[0].status, "rejected");
       assert.equal(error.report.modelCalls[0].requestId, "rejected-headers");
       return true;

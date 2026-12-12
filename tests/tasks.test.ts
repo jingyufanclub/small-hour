@@ -68,7 +68,7 @@ test("a selected task uses its complete scoped key without executing earlier wor
   app.runner.enqueue(selected, schedule);
   const result = await app.runner.run(selected);
   assert.equal(result?.status, "completed"); assert.equal(result?.id, selected.id);
-  assert.deepEqual(result?.steps[0].result, selected.input);
+  assert.deepEqual(result?.steps[0]?.result, selected.input);
   assert.deepEqual([...new Set(authorized)], ["account:a/job-2"]);
   assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
   assert.deepEqual(app.runner.inspect(task), earlier);
@@ -271,8 +271,8 @@ test("cancellation before entry causes no work and cancellation after a local co
   app.runner.enqueue({ ...task, id: "job-2" }, schedule);
   const result = await app.runner.runNext();
   assert.equal(result?.status, "cancelled"); assert.equal(result?.reason, "owner_cancelled");
-  assert.equal(result?.steps[0].status, "completed");
-  assert.equal(result?.steps[2].status, "not_started");
+  assert.equal(result?.steps[0]?.status, "completed");
+  assert.equal(result?.steps[2]?.status, "not_started");
   assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
 });
 
@@ -293,7 +293,7 @@ test("claim takeover during a model call never starts another call or lets the s
     const recovered = await b.runner.runNext();
     assert.equal(recovered?.status, "uncertain");
     assert.equal(recovered?.reason, "model_step_unresolved");
-    assert.equal(recovered?.steps[0].model?.report.modelCalls[0].status, "unknown");
+    assert.equal(recovered?.steps[0]?.model?.report.modelCalls[0]?.status, "unknown");
     b.runner.enqueue({ ...task, id: "job-2" }, schedule);
     assert.equal(await b.runner.runNext(), undefined);
   } finally { release.resolve(); }
@@ -321,9 +321,9 @@ test("revoked permission after a model response prevents the next local effect",
   const result = await app.runner.runNext();
   assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
   assert.equal(result?.status, "rejected"); assert.equal(result?.reason, "permission_revoked");
-  assert.equal(result?.steps[0].status, "completed");
-  assert.equal(result?.steps[1].model?.report.modelCalls[0].status, "responded");
-  assert.equal(result?.steps[2].status, "not_started");
+  assert.equal(result?.steps[0]?.status, "completed");
+  assert.equal(result?.steps[1]?.model?.report.modelCalls[0]?.status, "responded");
+  assert.equal(result?.steps[2]?.status, "not_started");
 });
 
 test("recovery reads committed steps without reauthorizing their completed effects", async t => {
@@ -436,7 +436,7 @@ test("worker abort during an external call preserves uncertainty and does not ru
   const app = f.open([definition]); app.runner.enqueue(task, schedule);
   const result = await app.runner.runNext({ signal: controller.signal });
   assert.equal(result?.status, "uncertain"); assert.equal(retries, 0);
-  assert.equal(result?.steps[0].model?.report.modelCalls[0].status, "unknown");
+  assert.equal(result?.steps[0]?.model?.report.modelCalls[0]?.status, "unknown");
   assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 0);
 });
 
@@ -499,7 +499,7 @@ test("model output rejection remains rejected and cannot be relabelled as comple
   app.runner.enqueue(task, schedule);
   const result = await app.runner.runNext();
   assert.equal(result?.status, "rejected"); assert.equal(result?.reason, "model_output_rejected");
-  assert.equal(result?.steps[0].model?.status, "completed");
+  assert.equal(result?.steps[0]?.model?.status, "completed");
   app.db.prepare("UPDATE small_hour_tasks SET status = 'completed', reason = NULL").run();
   assert.throws(() => app.runner.inspect(task), { code: "invalid_task" });
 });
@@ -519,7 +519,7 @@ test("attempt exhaustion retains an interrupted model call and its occupied scop
   try {
     const recovered = await b.runner.runNext();
     assert.equal(recovered?.status, "uncertain"); assert.equal(recovered?.reason, "attempt_limit");
-    assert.equal(recovered?.steps[0].model?.report.modelCalls[0].status, "unknown");
+    assert.equal(recovered?.steps[0]?.model?.report.modelCalls[0]?.status, "unknown");
     b.runner.enqueue({ ...task, id: "job-2" }, schedule);
     assert.equal(await b.runner.runNext(), undefined);
   } finally { release.resolve(); }
@@ -543,7 +543,7 @@ for (const method of ["runNext", "run"] as const) for (const stage of ["after-lo
     assert.equal(result?.status, stage === "in-model" ? "uncertain" : "completed");
     assert.equal(app.db.prepare("SELECT count(*) n FROM provider_calls").get()?.n, 1);
     assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, stage === "in-model" ? 1 : 2);
-    if (stage !== "in-model") assert.deepEqual(result?.steps[2].result, { eventId: "event-7", output: "item-7" });
+    if (stage !== "in-model") assert.deepEqual(result?.steps[2]?.result, { eventId: "event-7", output: "item-7" });
   });
 }
 

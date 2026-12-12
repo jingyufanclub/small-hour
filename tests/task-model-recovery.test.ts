@@ -24,7 +24,7 @@ function fixture(t: TestContext) {
   const open = (definition: TaskWorkflow<DatabaseSync>, workerId?: string) => {
     const db = new DatabaseSync(join(directory, "app.sqlite")); connections.add(db);
     db.exec("CREATE TABLE IF NOT EXISTS effects (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
-    const runner = new SqliteTaskRunner(db, [definition], { leaseMs: 100, now: () => now, workerId }); runner.initialize();
+    const runner = new SqliteTaskRunner(db, [definition], { leaseMs: 100, now: () => now, ...(workerId === undefined ? {} : { workerId }) }); runner.initialize();
     return { db, runner, close: () => { db.close(); connections.delete(db); } };
   };
   t.after(() => { for (const db of connections) db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -65,7 +65,7 @@ test("authorized composition recovery reuses the committed action and stages onl
   const reopened = f.open(workflow);
   const completed = (await reopened.runner.retryModel(task, selected))!;
   assert.equal(completed.status, "completed"); assert.equal(completed.attempts, 2);
-  assert.equal(completed.steps[1].model?.attempts.length, 2);
+  assert.equal(completed.steps[1]?.model?.attempts.length, 2);
   assert.equal(reopened.db.prepare("SELECT count(*) n FROM effects WHERE body = 'item-7'").get()?.n, 1);
   assert.equal(reopened.db.prepare("SELECT count(*) n FROM effects WHERE body = 'Saved item-7.'").get()?.n, 1);
   assert.equal(calls, 2);
@@ -108,6 +108,7 @@ test("a standalone structured selection recovers without reselecting an accepted
   const first = (await runner.runNext())!; assert.equal(parses, 0);
   const completed = (await runner.retryModel(task, decision(first)))!;
   assert.equal(completed.status, "completed");
+  assert.ok(completed.steps[0]);
   assert.deepEqual((completed.steps[0].result as { value: unknown }).value, { itemId: "item-7" });
   assert.equal(calls, 2); assert.ok(parses > 0);
   assert.equal(await runner.runNext(), undefined); assert.equal(calls, 2);
@@ -130,7 +131,7 @@ test("stale decisions and changed recovery limits cannot purchase another task a
 test("legacy and malformed recovery requests leave task claims untouched", async t => {
   const f = fixture(t); let calls = 0;
   const workflow = definition(runtime({ name: "fixture", async complete() { calls++; throw new Error("response lost"); } }));
-  workflow.steps = workflow.steps.map(step => step.kind === "model" ? { ...step, recovery: undefined } : step);
+  for (const step of workflow.steps) if (step.kind === "model") delete step.recovery;
   const { runner } = f.open(workflow); runner.enqueue(task, schedule);
   const first = (await runner.runNext())!, selected = decision(first);
   await assert.rejects(runner.retryModel(task, selected), { code: "invalid_request" });
@@ -162,7 +163,7 @@ test("task attempt exhaustion and model call exhaustion remain independent limit
       const first = (await runner.runNext())!;
       const result = await runner.retryModel(task, decision(first));
       assert.equal(result?.status, "uncertain"); assert.equal(calls, 1);
-      assert.equal(result?.steps[2].status, "not_started");
+      assert.equal(result?.steps[2]?.status, "not_started");
       if (limit === "task") assert.equal(result?.reason, "attempt_limit");
     });
   }
@@ -211,9 +212,9 @@ test("permission revoked during recovery prevents accepting or staging the gener
   const pending = runner.retryModel(task, decision((await runner.runNext())!)); await entered.promise;
   allowed = false; release.resolve();
   const result = (await pending)!;
-  assert.equal(result.status, "rejected"); assert.equal(result.steps[1].status, "unresolved");
-  assert.equal(result.steps[1].model?.report.modelCalls[0].status, "responded");
-  assert.equal(result.steps[2].status, "not_started");
+  assert.equal(result.status, "rejected"); assert.equal(result.steps[1]?.status, "unresolved");
+  assert.equal(result.steps[1].model?.report.modelCalls[0]?.status, "responded");
+  assert.equal(result.steps[2]?.status, "not_started");
   assert.equal(db.prepare("SELECT count(*) n FROM effects").get()?.n, 1); assert.equal(calls, 2);
 });
 
@@ -234,8 +235,9 @@ test("a superseded worker's late response cannot replace the recovered output", 
   release.resolve(); await assert.rejects(old);
   const current = b.runner.inspect(task)!;
   assert.equal(current.status, "completed");
-  assert.equal((current.steps[1].result as { output: string }).output, "Current output.");
-  assert.equal(current.steps[1].model?.attempts[0].report.modelCalls[0].stop?.reason, "end_turn");
+  assert.ok(current.steps[1]?.kind === "model" && current.steps[1].status === "completed");
+  assert.equal(current.steps[1].result.output, "Current output.");
+  assert.equal(current.steps[1].model.attempts[0]?.report.modelCalls[0]?.stop?.reason, "end_turn");
   assert.equal(b.db.prepare("SELECT count(*) n FROM effects WHERE body = 'obsolete output'").get()?.n, 0);
   assert.equal(calls, 2);
 });
@@ -273,7 +275,8 @@ test("verified worker loss releases only its exact claim and fences late output 
   assert.equal((await oldOutcome)?.code, "claim_lost");
   const current = b.runner.inspect(task)!;
   assert.equal(current.status, "completed");
-  assert.equal((current.steps[1].result as { output: string }).output, "Recovered.");
+  assert.ok(current.steps[1]?.kind === "model" && current.steps[1].status === "completed");
+  assert.equal(current.steps[1].result.output, "Recovered.");
   assert.equal(b.db.prepare("SELECT count(*) n FROM effects WHERE body = 'Obsolete.'").get()?.n, 0);
 });
 
@@ -286,7 +289,7 @@ test("verified worker loss reuses a saved model result after final task storage 
   a.db.exec("CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON small_hour_tasks WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'storage interruption'); END");
   await assert.rejects(a.runner.run(task), /storage interruption/);
   const running = a.runner.inspect(task)!;
-  assert.equal(running.steps[1].status, "completed");
+  assert.equal(running.steps[1]?.status, "completed");
   a.db.exec("DROP TRIGGER fail_finish"); a.close();
   const b = f.open(workflow, "worker-b");
   b.runner.revokeClaim(task, { claim: running.claim!, reason: "Supervisor confirmed worker exit", evidence: { exitedWorker: "worker-a" } });

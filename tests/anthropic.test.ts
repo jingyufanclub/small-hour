@@ -32,6 +32,7 @@ test("an injected Anthropic client cannot hide SDK retries from the runtime budg
   await assert.rejects(runtime.turn({ agentId: "a", input: "go" }), (error: unknown) => {
     assert.ok(error instanceof RuntimeError && error.report);
     assert.equal(error.code, "provider_failed");
+    assert.ok(error.report.modelCalls[0]);
     assert.equal(error.report.modelCalls[0].status, "rejected");
     assert.equal(error.report.modelCalls[0].requestId, "req-denied");
     return true;
@@ -61,6 +62,7 @@ for (const failure of [400, 408, 429, 503, "connection"] as const) {
       assert.equal(result.status, "reply");
       assert.deepEqual(result.modelCalls.map(call => [call.status, call.requestId, spend.inspect(call.callId)?.status]),
         [["rejected", "failed-request", "rejected"], ["responded", "ready-request", "accepted"]]);
+      assert.ok(result.modelCalls[1]);
       assert.equal(result.modelCalls[1].responseId, "message-1");
       assert.equal(spend.inspect(result.modelCalls[1].callId)?.record?.responseId, "message-1");
       assert.equal(requests.length, 2);
@@ -69,6 +71,7 @@ for (const failure of [400, 408, 429, 503, "connection"] as const) {
       await assert.rejects(pending, error => {
         assert.ok(error instanceof RuntimeError && error.report);
         assert.equal(error.code, failure === 400 ? "provider_failed" : "model_call_denied");
+        assert.ok(error.report.modelCalls[0]);
         assert.equal(error.report.modelCalls[0].status, failure === 400 ? "rejected" : "unknown");
         return true;
       });
@@ -99,6 +102,9 @@ test("a provider response without usage remains a known response with unknown co
     content: [{ type: "text", text: "done" }], stop_reason: "end_turn", stop_sequence: null,
   } }]);
   const result = await runtime.turn({ agentId: "a", input: "go" });
+  assert.equal(result.status, "reply");
+  assert.equal(result.output, "done");
+  assert.ok(result.modelCalls[0]);
   assert.equal(result.modelCalls[0].status, "responded");
   assert.equal(result.modelCalls[0].requestId, "req-no-usage");
   assert.equal(result.modelCalls[0].usage, undefined);

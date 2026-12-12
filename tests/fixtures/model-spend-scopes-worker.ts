@@ -2,12 +2,16 @@ import { DatabaseSync } from "node:sqlite";
 import { EmptyMemorySource, RuntimeError, SmallHourRuntime, StaticPersonaSource } from "../../src/index.js";
 import { SqliteModelCallStore, type ModelSpendPolicy } from "../../src/durable/sqlite.js";
 
-const db = new DatabaseSync(process.argv[2]); db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON");
-const stage = process.argv[3], account = stage === "account" ? "a" : process.argv[4];
+const [path, stage, selectedAccount] = process.argv.slice(2);
+if (!path || !stage || !selectedAccount) throw new Error("Expected database path, stage and account");
+const db = new DatabaseSync(path); db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON");
+const account = stage === "account" ? "a" : selectedAccount;
 const spend = new SqliteModelCallStore(db);
 const competing = stage === "shared" || stage === "account";
 if (competing) {
-  const go = new Promise<void>(resolve => process.once("message", () => resolve())); process.send!("ready"); await go;
+  if (!process.send) throw new Error("Expected worker IPC");
+  const go = new Promise<void>(resolve => process.once("message", () => resolve()));
+  process.send("ready"); await go;
 }
 const policy: ModelSpendPolicy = { quote: () => ({ scopes: [{ scope: "app:month", limit: stage === "account" ? 20 : 10 },
   { scope: `account:${account}:month`, limit: 10 }], amount: 10, pricing: {} }), charge: () => {

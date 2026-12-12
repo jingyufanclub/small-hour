@@ -3,6 +3,7 @@ import { EmptyMemorySource, SmallHourRuntime, StaticPersonaSource } from "../../
 import { SqliteModelStepStore } from "../../src/durable/sqlite.js";
 
 const [path, stage] = process.argv.slice(2);
+if (!path || !stage) throw new Error("Expected database path and worker stage");
 const db = new DatabaseSync(path);
 const kill = () => process.kill(process.pid, "SIGKILL");
 const runtime = new SmallHourRuntime({

@@ -13,9 +13,9 @@ const text = (output = "done"): ProviderResponse => ({ content: [{ type: "text",
 const use = (id: string, name = "read", input: unknown = {}): ProviderResponse => ({
   content: [{ type: "tool_use", id, name, input }], stopReason: "tool_use",
 });
-function runtime(provider: ModelProvider, events: TraceEvent[], options: Partial<RuntimeOptions> = {}) {
+function runtime(provider: ModelProvider, events?: TraceEvent[], options: Partial<RuntimeOptions> = {}) {
   return new SmallHourRuntime({ provider, persona: new StaticPersonaSource("private instructions"), memory: new EmptyMemorySource(),
-    tracing: { sink: { record: event => { events.push(event); } }, content: { maxBytes: 100_000 } },
+    ...(events && { tracing: { sink: { record: event => { events.push(event); } }, content: { maxBytes: 100_000 } } }),
     retry: { attempts: 1, delayMs: () => 0 }, ...options });
 }
 function captured(event: TraceEvent): any {
@@ -45,6 +45,7 @@ test("one trace joins actual model requests, parsed tool input, results, and fin
   const attempts = events.filter(event => event.type === "model.started");
   assert.equal(attempts.length, 2);
   assert.ok(attempts.every(event => event.parentSpanId === turn.spanId));
+  assert.ok(attempts[0] && attempts[1]);
   assert.notEqual(attempts[0].spanId, attempts[1].spanId);
   const tool = events.find(event => event.type === "tool.requested")!;
   assert.equal(tool.parentSpanId, attempts[0].spanId);
@@ -53,6 +54,7 @@ test("one trace joins actual model requests, parsed tool input, results, and fin
   assert.equal(executed.spanId, tool.spanId);
   const requests = events.filter(event => event.type === "model.request" && event.format === "runtime");
   assert.deepEqual(requests.map(event => captured(event).messages), sent);
+  assert.ok(requests[0]);
   assert.equal(captured(requests[0]).messages.length, 2);
   const finish = events.find(event => event.type === "tool.finished");
   assert.ok(finish?.type === "tool.finished");
@@ -92,8 +94,9 @@ test("metadata capture omits content and untraced execution keeps its existing r
     assert.ok(selected.every(event => event.content?.status === "omitted"));
   }
   assert.ok(events.some(event => event.type === "model.request" && event.format === "provider"));
-  const plain = await runtime(provider, [], { tracing: undefined }).turn({ agentId: "agent", input: "private input" });
+  const plain = await runtime(provider).turn({ agentId: "agent", input: "private input" });
   assert.equal("trace" in plain, false);
+  assert.ok(plain.modelCalls[0]);
   assert.equal("trace" in plain.modelCalls[0], false);
 });
 
@@ -101,7 +104,7 @@ test("failed tracing cannot mutate requests, authorize denied writes, or replay 
   const events: TraceEvent[] = [];
   let calls = 0, effects = 0;
   const result = await runtime({ name: "fixture", async complete(request) {
-    assert.equal(request.messages[0].content, "original");
+    assert.equal(request.messages[0]?.content, "original");
     if (++calls === 1) return { content: [
       { type: "tool_use", id: "choose", name: "small_hour_choose", input: { action: "wait" } },
       { type: "tool_use", id: "denied", name: "write", input: {} },
@@ -139,6 +142,7 @@ test("each retried provider attempt has a distinct span and its original call ou
   assert.deepEqual(sent[1], sent[0]);
   assert.equal(finished.length, 2);
   assert.deepEqual(finished.map(event => event.type === "model.finished" && event.record.status), ["unknown", "responded"]);
+  assert.ok(finished[0] && finished[1]);
   assert.notEqual(finished[0].spanId, finished[1].spanId);
   assert.deepEqual(finished.map(event => event.type === "model.finished" && event.record.callId), result.modelCalls.map(call => call.callId));
   assert.doesNotMatch(JSON.stringify(events), /temporary private detail/);
@@ -196,15 +200,17 @@ test("cancellation closes uncertain model work and ignores late provider observa
 test("concurrent turns never mix trace identities or selected context", async () => {
   const events: TraceEvent[] = [], gate = callbackGate();
   const app = runtime({ name: "fixture", async complete(request) {
-    if (request.messages[0].content === "first private input") await gate.wait();
-    return text(String(request.messages[0].content));
+    const content = request.messages[0]?.content;
+    assert.ok(typeof content === "string");
+    if (content === "first private input") await gate.wait();
+    return text(content);
   } }, events);
   const first = app.turn({ agentId: "first", input: "first private input" });
   await gate.entered;
   const second = await app.turn({ agentId: "second", input: "second private input" });
   await gate.release(); const result = await first;
   assert.ok(result.trace && second.trace); assert.notEqual(result.trace.traceId, second.trace.traceId);
-  for (const [id, owner, excluded] of [[result.trace.traceId, "first", "second private input"], [second.trace.traceId, "second", "first private input"]]) {
+  for (const [id, owner, excluded] of [[result.trace.traceId, "first", "second private input"], [second.trace.traceId, "second", "first private input"]] as const) {
     const selected = events.filter(event => event.traceId === id);
     assert.ok(selected.length > 0 && selected.every(event => event.agentId === owner));
     assert.doesNotMatch(JSON.stringify(selected), new RegExp(excluded));
@@ -234,7 +240,7 @@ test("a rejected final output and failed export preserve a completed effect with
   assert.equal(writes, 1); assert.equal(calls, 2); assert.equal(result.status, "rejected");
   assert.equal(result.accepted, false);
   assert.equal(result.output, "rejected output");
-  assert.deepEqual(result.toolCalls[0].receiptIds, ["committed-1"]);
+  assert.deepEqual(result.toolCalls[0]?.receiptIds, ["committed-1"]);
   const check = events.find(event => event.type === "check.finished");
   assert.ok(check?.type === "check.finished"); assert.equal(check.verdict, "rejected");
   const end = events.at(-1); assert.ok(end?.type === "turn.finished"); assert.equal(end.status, "rejected");
@@ -311,7 +317,7 @@ test("enabling tracing does not reread the application's input or model getters"
   const provider: ModelProvider = { name: "fixture", get model() { modelReads++; return "selected-model"; },
     async complete(request) { sent.push(request.messages.at(-1)?.content); return text(); } };
   const input = { agentId: "agent", get input() { return `value-${++reads}`; } };
-  await runtime(provider, [], { tracing: undefined }).turn(input);
+  await runtime(provider).turn(input);
   const baseline = { reads, modelReads };
   reads = 0; modelReads = 0;
   await runtime(provider, []).turn(input);

@@ -41,11 +41,14 @@ for (const failure of ["transport", "missing-usage", "settlement-write"] as cons
     const provider: ModelProvider = { name: "fixture", async complete() {
       calls++;
       if (failure === "transport") throw new Error("response lost");
-      return failure === "missing-usage" ? { ...response, usage: undefined, stopReason: "max_tokens" } : response;
+      return failure === "missing-usage" ? { content: response.content, stopReason: "max_tokens" } : response;
     } };
     await assert.rejects(app.steps.run(request, runtime(app.spend, provider), input, { recovery }),
       { code: failure === "transport" ? "provider_failed" : failure === "missing-usage" ? "incomplete_stop" : "model_call_accounting_failed" });
-    const first = app.steps.inspect(request)!, oldCall = first.report.modelCalls[0], oldSpend = app.spend.inspect(oldCall.callId);
+    const first = app.steps.inspect(request);
+    const oldCall = first?.report.modelCalls[0];
+    assert.ok(first && oldCall);
+    const oldSpend = app.spend.inspect(oldCall.callId);
     assert.equal(oldSpend?.status, failure === "settlement-write" ? "reserved" : "unknown");
     assert.equal(app.spend.inspectBudget("budget").totalAmount, 10);
     if (failure === "settlement-write") {
@@ -59,9 +62,10 @@ for (const failure of ["transport", "missing-usage", "settlement-write"] as cons
     const accepted = await reopened.steps.recover(request, model, input, decision(reopened.steps));
     assert.equal(accepted.result.accepted, true);
     assert.deepEqual(reopened.spend.inspect(oldCall.callId), oldSpend);
-    assert.deepEqual(reopened.steps.inspect(request)?.attempts[0].report, first.report);
+    assert.deepEqual(reopened.steps.inspect(request)?.attempts[0]?.report, first.report);
     assert.equal(reopened.spend.inspectBudget("budget").totalAmount, 13);
     const newCall = accepted.result.modelCalls[0];
+    assert.ok(newCall);
     assert.equal(reopened.spend.inspect(newCall.callId)?.status, "accepted"); assert.notEqual(newCall.callId, oldCall.callId);
     await reopened.steps.run(request, model, input, { recovery });
     assert.equal(calls, 2); assert.equal(reopened.spend.inspectBudget("budget").totalAmount, 13);
@@ -72,11 +76,13 @@ test("an explicit recovery decision cannot release unknown money to buy another 
   const app = fixture(t).open(); let calls = 0;
   const model = runtime(app.spend, { name: "fixture", async complete() { calls++; throw new Error("response lost"); } }, 10);
   await assert.rejects(app.steps.run(request, model, input, { recovery }), { code: "provider_failed" });
-  const oldCall = app.steps.inspect(request)!.report.modelCalls[0];
+  const oldCall = app.steps.inspect(request)?.report.modelCalls[0];
+  assert.ok(oldCall);
   await assert.rejects(app.steps.recover(request, model, input, decision(app.steps)), { code: "model_call_denied" });
   assert.equal(calls, 1); assert.equal(app.spend.inspect(oldCall.callId)?.status, "unknown");
   assert.equal(app.spend.inspectBudget("budget").totalAmount, 10);
   const current = app.steps.inspect(request)!;
+  assert.ok(current.report.modelCalls[0]);
   assert.equal(current.attempts.length, 2); assert.equal(current.report.modelCalls[0].status, "not_started");
   assert.equal(app.spend.inspect(current.report.modelCalls[0].callId)?.status, "denied");
 });
@@ -88,12 +94,14 @@ test("a superseded response preserves charge evidence without settling its old r
     calls++; entered(); await gate; return { ...response, requestId: "late-response" };
   } }), input, { recovery });
   const oldFailure = assert.rejects(old, { code: "step_changed" }); await started;
-  const oldCall = app.steps.inspect(request)!.report.modelCalls[0];
+  const oldCall = app.steps.inspect(request)?.report.modelCalls[0];
+  assert.ok(oldCall);
   assert.equal(app.spend.inspect(oldCall.callId)?.status, "reserved");
   await app.steps.recover(request, runtime(app.spend, { name: "fixture", async complete() { calls++; return response; } }), input, decision(app.steps));
   release(); await oldFailure;
   const state = app.steps.inspect(request)!;
   assert.equal(state.status, "completed");
+  assert.ok(state.attempts[0]?.report.modelCalls[0]);
   assert.equal(state.attempts[0].report.modelCalls[0].requestId, "late-response");
   assert.deepEqual(state.attempts[0].report.modelCalls[0].usage, usage);
   assert.equal(app.spend.inspect(oldCall.callId)?.status, "reserved");

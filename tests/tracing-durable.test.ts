@@ -29,6 +29,7 @@ test("persisted trace evidence survives restart, authorized recovery, and comple
   assert.ok(result.result.trace);
   assert.equal(result.result.trace.traceId, turn.trace.traceId);
   assert.notEqual(result.result.trace.spanId, first.report.trace?.spanId);
+  assert.ok(state.attempts[0] && state.report.modelCalls[0]);
   assert.deepEqual(state.attempts[0].report.trace, first.report.trace);
   assert.equal(state.report.modelCalls[0].trace?.traceId, turn.trace.traceId);
   const count = events.length;

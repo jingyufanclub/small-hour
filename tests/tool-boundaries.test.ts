@@ -60,8 +60,10 @@ test("an explicit selection excludes tools registered later and accepts the sele
   tools.register({ name: "delete", description: "Delete", inputSchema: {}, parse: parseEmpty, execute: () => ++writes });
   const result = await bounded.turn({ agentId: "app", input: "read", allowedTools: ["read"] });
   assert.equal(reads, 1); assert.equal(writes, 0);
+  assert.ok(result.toolCalls[0]);
   assert.equal(result.toolCalls[0].errorCode, "tool_not_allowed");
   assert.equal(result.toolCalls[0].status, "not_started");
+  assert.ok(result.toolCalls[1]);
   assert.equal(result.toolCalls[1].status, "completed");
   for (const request of selected.requests as ProviderRequest[]) assert.deepEqual(request.tools.map(item => item.name), ["read"]);
 });
@@ -161,7 +163,9 @@ test("invalid arguments never start a write and valid parsed arguments reach sto
     const events: TraceEvent[] = [];
     const result = await runtime(selected.provider, tools, events).turn({ agentId: "app", input: "save", allowedTools: ["save"] });
     assert.deepEqual({ ...db.prepare("SELECT * FROM notes").get() }, { id: "note-1", body: "accepted" });
+    assert.ok(result.toolCalls[0]);
     assert.equal(result.toolCalls[0].status, "not_started");
+    assert.ok(result.toolCalls[1]);
     assert.equal(result.toolCalls[1].status, "completed");
     assert.ok(!JSON.stringify({ requests: selected.requests, events, result }).includes(secret));
   } finally { db.close(); }
@@ -175,6 +179,7 @@ test("recoverable exceptions cannot disclose messages, causes or stacks to the m
     const tools = new ToolRegistry([{ name: "read", description: "Read", mode: "read", inputSchema: {}, parse: parseEmpty,
       execute() { throw thrown; } }]);
     const result = await runtime(selected.provider, tools, events).turn({ agentId: "app", input: "read", allowedTools: ["read"] });
+    assert.ok(result.toolCalls[0]);
     assert.equal(result.toolCalls[0].errorCode, "tool_failed");
     assert.deepEqual((selected.requests[1] as ProviderRequest).messages.at(-1)?.content, [{
       type: "tool_result", toolUseId: "call-1", isError: true,
@@ -192,6 +197,7 @@ test("asynchronous argument parsers cannot start an effect", async () => {
     const tools = new ToolRegistry([{ name: "write", description: "Write", inputSchema: {}, parse, execute: () => ++writes }]);
     const result = await runtime(selected.provider, tools).turn({ agentId: "app", input: "write", allowedTools: ["write"] });
     assert.equal(writes, 0);
+    assert.ok(result.toolCalls[0]);
     assert.equal(result.toolCalls[0].status, "not_started");
     assert.ok(!JSON.stringify(selected.requests).includes(secret));
   }
@@ -208,6 +214,7 @@ test("explicit safe feedback reaches the model without its private cause", async
     const result = await runtime(selected.provider, tools, events).turn({ agentId: "app", input: "read", allowedTools: ["read"] });
     assert.ok(JSON.stringify(selected.requests).includes(publicMessage));
     assert.ok(!JSON.stringify({ requests: selected.requests, events, result }).includes(secret));
+    assert.ok(result.toolCalls[0]);
     assert.equal(result.toolCalls[0].status, phase === "parse" ? "not_started" : "unknown");
   }
 });
@@ -217,6 +224,7 @@ test("rejected choice parsing uses the same private error boundary", async () =>
   const result = await runtime(selected.provider).turn({ agentId: "app", input: "choose", choice: {
     description: "Choose", inputSchema: {}, required: false, parse() { throw new Error(secret); },
   } });
+  assert.ok(result.toolCalls[0]);
   assert.equal(result.toolCalls[0].status, "not_started");
   assert.ok(!JSON.stringify(selected.requests).includes(secret));
 });
@@ -237,6 +245,7 @@ for (const { feedback, receipt } of [
   await assert.rejects(runtime(selected.provider, tools, events).turn({ agentId: "app", input: "write", allowedTools: ["write"] }), error => {
     assert.ok(error instanceof RuntimeError);
     assert.equal(error.code, "tool_outcome_unknown");
+    assert.ok(error.report?.toolCalls[0]);
     assert.equal(error.report?.toolCalls[0].status, "unknown");
     assert.deepEqual(error.report.toolCalls[0].receiptIds, receipt ? ["note-1"] : []);
     assert.ok(!JSON.stringify(error.report).includes(secret));

@@ -45,6 +45,7 @@ test("a provider sees one committed reservation in every applicable budget and o
     return response;
   } }).turn(input);
   assert.equal(calls, 1);
+  assert.ok(result.modelCalls[0]);
   assert.deepEqual(observer.spend.inspect(result.modelCalls[0].callId)?.quote, policy().quote(context("unused")));
   for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).acceptedAmount, 3);
   assert.equal(observer.db.prepare("SELECT sum(charged_amount) n FROM model_calls").get()?.n, 3);
@@ -57,6 +58,7 @@ for (const exhausted of limits) test(`exhausting ${exhausted.scope} denies the c
   await assert.rejects(runtime(spend, provider).turn(input), { code: "model_call_denied" });
   assert.equal(calls, 1);
   for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).totalAmount, scope === exhausted.scope ? 10 : 0);
+  assert.ok(first.modelCalls[0]);
   const denied = String(db.prepare("SELECT call_id FROM model_calls WHERE call_id <> ?").get(first.modelCalls[0].callId)?.call_id);
   assert.equal(spend.inspect(denied)?.status, "denied");
 });
@@ -78,7 +80,8 @@ for (const failure of ["ABORT", "IGNORE"]) test(`a ${failure.toLowerCase()} on t
 
 test("unknown calls keep every allowance across restart until one evidenced reconciliation settles them", async t => {
   const app = fixture(t), first = app.open(); let calls = 0;
-  const result = await runtime(first.spend, { name: "fixture", async complete() { calls++; return { ...response, usage: undefined }; } }).turn(input);
+  const result = await runtime(first.spend, { name: "fixture", async complete() { calls++; return { content: response.content, stopReason: response.stopReason }; } }).turn(input);
+  assert.ok(result.modelCalls[0]);
   const id = result.modelCalls[0].callId; first.close(); const reopened = app.open();
   assert.equal(reopened.spend.inspect(id)?.status, "unknown");
   assert.equal(reopened.spend.inspect(id)?.record?.status, "responded");
@@ -114,6 +117,7 @@ test("lowered limits and underestimated charges preserve exposure in all budgets
   const { spend } = fixture(t).open(); let calls = 0;
   const provider: ModelProvider = { name: "fixture", async complete() { calls++; return response; } };
   await runtime(spend, provider).turn(input);
+  assert.ok(limits[0] && limits[1]);
   await assert.rejects(runtime(spend, provider, policy([{ ...limits[0], limit: 2 }, limits[1]], 1)).turn(input), { code: "model_call_denied" });
   const p = policy(limits, 7); p.charge = () => 20;
   await runtime(spend, provider, p).turn(input);

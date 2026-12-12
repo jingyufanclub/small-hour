@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { SqliteTaskRunner, type OperationRequest } from "../../src/durable/sqlite.js";
 
 const [path, url, mode, idempotency, productJson, scheduleJson] = process.argv.slice(2);
+if (!path || !url || !productJson || !scheduleJson || (mode !== "stage" && mode !== "dispatch")) throw new Error("Invalid delivery fixture arguments");
 if (idempotency !== "key" && idempotency !== "none") throw new Error("Invalid sink contract");
 const db = new DatabaseSync(path);
 db.exec("PRAGMA busy_timeout = 5000");

@@ -53,9 +53,12 @@ for (const keySource of ["explicit", "environment"] as const) {
     const provider = new AnthropicProvider({ model: "selected-model", ...(keySource === "explicit" ? { apiKey: "selected-test-key" } : {}) });
     const result = await runtime(provider).turn({ agentId: "reader", input: "Read the supplied facts." });
     assert.equal(result.status, "reply");
+    assert.ok(result.modelCalls[0]);
     assert.equal(result.modelCalls[0].requestId, "request-7");
+    assert.ok(result.usage[0]);
     assert.equal(result.usage[0].freshInputTokens, 12);
     assert.equal(requests.length, 1);
+    assert.ok(requests[0]);
     assert.equal(requests[0].url, "https://api.anthropic.com/v1/messages");
     const headers = new Headers(requests[0].options.headers);
     assert.equal(headers.get("x-api-key"), keySource === "explicit" ? "selected-test-key" : "environment-test-key");
@@ -68,7 +71,7 @@ test("managed Anthropic clients reject missing or blank API keys before credenti
   let requests = 0;
   t.mock.method(globalThis, "fetch", async () => { requests++; return new Response(); });
   for (const apiKey of [undefined, "", "   "]) {
-    assert.throws(() => new AnthropicProvider({ model: "selected-model", apiKey }), /API key/);
+    assert.throws(() => new AnthropicProvider({ model: "selected-model", ...(apiKey === undefined ? {} : { apiKey }) }), /API key/);
   }
   process.env.ANTHROPIC_API_KEY = "environment-test-key";
   assert.throws(() => new AnthropicProvider({ model: "selected-model", apiKey: "" }), /API key/);
@@ -124,6 +127,7 @@ test("explicit Anthropic clients retain application-owned credentials, destinati
   const provider = new AnthropicProvider({ model: "selected-model", client });
   const result = await runtime(provider).turn({ agentId: "reader", input: "Read supplied facts." });
   assert.equal(result.status, "reply");
+  assert.ok(requests[0]);
   assert.equal(requests[0].url, `${baseURL}/v1/messages`);
   assert.equal(new Headers(requests[0].options.headers).get("x-api-key"), "client-test-key");
   assert.equal(new Headers(requests[0].options.headers).get("x-app-context"), "selected");
