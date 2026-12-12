@@ -62,7 +62,8 @@ test("local and model work survives reopen and authorized recovery with delivery
   const failed = (await runner.runNext())!;
   assert.equal(failed.status, "uncertain");
   assert.equal(db.prepare("SELECT COUNT(*) n FROM effects").get()?.n, 1);
-  const model = failed.steps[1].model!;
+  const model = failed.steps[1]?.model;
+  assert.ok(model);
   f.close(db); f.advance(200);
   db = f.open(["small_hour_deliveries"]);
   runner = new SqliteTaskRunner(db, [workflow], { leaseMs: 100, ...f.clock }); runner.initialize();
@@ -141,7 +142,7 @@ test("task times distinguish submission, execution and no-op cancellation from d
   f.advance(120); const completed = (await runner.runNext())!;
   assert.deepEqual(stamps(completed), { createdAt: 100, updatedAt: 150 });
   assert.equal(completed.dueAt, 120); assert.equal(completed.leaseUntil, null);
-  const local = completed.steps[0]; assert.ok(local.kind === "local" && local.status === "completed");
+  const local = completed.steps[0]; assert.ok(local?.kind === "local" && local.status === "completed");
   assert.deepEqual(stamps(local.receipt), { createdAt: 120, updatedAt: 150 });
   f.advance(200); assert.deepEqual(runner.cancel(request, "too late"), completed);
   assert.deepEqual(runner.enqueue(request, { ...timing, dueAt: 120 }), completed);
@@ -174,19 +175,22 @@ test("delivery evidence timestamps advance only when new evidence is retained", 
       f.advance(150); return { status: "uncertain", reason: "connection_lost" };
     } } }] };
   const runner = new SqliteTaskRunner(db, [workflow], { leaseMs: 100, ...f.clock }); runner.initialize(); runner.enqueue(request, timing);
-  const started = (await runner.runNext())!.steps[0].delivery!;
+  const started = (await runner.runNext())?.steps[0]?.delivery;
+  assert.ok(started);
   assert.deepEqual(stamps(started), { createdAt: 100, updatedAt: 150 });
+  assert.ok(started.attempts[0]);
   const attemptId = started.attempts[0].id;
   f.advance(155);
   assert.deepEqual(runner.recordDeliveryOutcome(request, { attemptId,
-    outcome: { status: "uncertain", reason: "connection_lost" } }).steps[0].delivery, started);
+    outcome: { status: "uncertain", reason: "connection_lost" } }).steps[0]?.delivery, started);
   f.advance(160); const outcome = { status: "accepted" as const, receipt: { id: "remote-7", evidence: "receipt" } };
-  const accepted = runner.recordDeliveryOutcome(request, { attemptId, outcome }).steps[0].delivery!;
+  const accepted = runner.recordDeliveryOutcome(request, { attemptId, outcome }).steps[0]?.delivery;
+  assert.ok(accepted);
   assert.deepEqual(stamps(accepted), { createdAt: 100, updatedAt: 160 });
-  f.advance(180); assert.deepEqual(runner.recordDeliveryOutcome(request, { attemptId, outcome }).steps[0].delivery, accepted);
-  assert.deepEqual(runner.recordDeliveryOutcome(request, { attemptId, outcome: { status: "uncertain", reason: "late_timeout" } }).steps[0].delivery, accepted);
+  f.advance(180); assert.deepEqual(runner.recordDeliveryOutcome(request, { attemptId, outcome }).steps[0]?.delivery, accepted);
+  assert.deepEqual(runner.recordDeliveryOutcome(request, { attemptId, outcome: { status: "uncertain", reason: "late_timeout" } }).steps[0]?.delivery, accepted);
   const confirmed = runner.recordDeliveryOutcome(request, { attemptId,
-    outcome: { ...outcome, status: "confirmed", confirmation: { level: "device", evidence: "ack-7" } } }).steps[0].delivery!;
+    outcome: { ...outcome, status: "confirmed", confirmation: { level: "device", evidence: "ack-7" } } }).steps[0]?.delivery;
   assert.deepEqual(stamps(confirmed), { createdAt: 100, updatedAt: 180 });
 });
 
@@ -257,7 +261,7 @@ test("published records upgrade with unknown history and retain replay and pendi
   assert.equal(completed.status, "completed"); assert.deepEqual(stamps(completed), { createdAt: null, updatedAt: null });
   const delivered = runner.inspect({ ...request, id: "delivery-task" })!;
   assert.equal(delivered.status, "completed");
-  assert.deepEqual(stamps(delivered.steps[0].delivery), { createdAt: null, updatedAt: null });
+  assert.deepEqual(stamps(delivered.steps[0]?.delivery), { createdAt: null, updatedAt: null });
   assert.equal((await runner.runNext())?.id, "queued-task");
   assert.deepEqual(stamps(runner.inspect({ ...request, id: "queued-task" })), { createdAt: null, updatedAt: 1000 });
   assert.equal(db.prepare("SELECT COUNT(*) n FROM effects").get()?.n, 3);

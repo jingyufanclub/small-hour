@@ -59,10 +59,12 @@ test("an opted-in text step retries explicitly after reopen and replays its acce
   assert.notEqual(result.attemptId, previous.attemptId);
   const state = recovered.store.inspect(request)!;
   assert.equal(state.attempts.length, 2);
+  assert.ok(state.attempts[0] && state.attempts[1]);
   assert.equal(state.attempts[0].status, "failed");
   assert.deepEqual(state.attempts[0].recovery, approved);
   assert.deepEqual(state.attempts[0].report, previous.report);
   assert.deepEqual(turnIds, [previous.report.turnId, previous.report.turnId]);
+  assert.ok(state.attempts[0].report.modelCalls[0] && state.attempts[1].report.modelCalls[0]);
   assert.equal(state.attempts[0].report.modelCalls[0].attempt, 1);
   assert.equal(state.attempts[1].report.modelCalls[0].attempt, 1);
   assert.notEqual(state.attempts[0].report.modelCalls[0].callId, state.attempts[1].report.modelCalls[0].callId);
@@ -92,7 +94,7 @@ test("recovery requires initial opt-in, explicit tool exclusion, unchanged input
   const { store } = fixture(t); let calls = 0;
   const model = runtime({ name: "fixture", async complete() { calls++; return truncated; } });
   for (const changed of [
-    { ...input, allowedTools: undefined },
+    { agentId: input.agentId, input: input.input },
     { ...input, allowedTools: ["write"] },
     { ...input, choice: { description: "choose", inputSchema: {}, onChoice: () => assert.fail("choice effect") } },
   ]) await assert.rejects(store.run(request, model, changed, { recovery }), { code: "invalid_request" });
@@ -129,8 +131,13 @@ test("attempt limits cannot be reset while unknown calls and costs remain in his
   await assert.rejects(store.run(request, make(), input, { recovery: { ...recovery, maxAttempts: 2 } }), { code: "provider_failed" });
   await assert.rejects(store.recover(request, make(), input, decision(store)), { code: "provider_failed" });
   const state = store.inspect(request)!;
-  assert.deepEqual(state.attempts.map(attempt => attempt.report.modelCalls[0].status), ["unknown", "unknown"]);
-  assert.ok(state.attempts.every(attempt => attempt.report.modelCalls[0].usage === undefined));
+  assert.equal(state.attempts.length, 2);
+  for (const attempt of state.attempts) {
+    const call = attempt.report.modelCalls[0];
+    assert.ok(call);
+    assert.equal(call.status, "unknown");
+    assert.equal(call.usage, undefined);
+  }
   await assert.rejects(store.recover(request, make(), input, decision(store)), { code: "recovery_limit" });
   assert.equal(calls, 2);
 });
@@ -157,6 +164,7 @@ test("a takeover fences the late worker while preserving its response only in ar
   assert.equal(state.status, "completed");
   assert.deepEqual(state.report, acceptedReport);
   assert.deepEqual(state.status === "completed" && state.result, result.result);
+  assert.ok(state.attempts[0]?.report.modelCalls[0]);
   assert.equal(state.attempts[0].status, "superseded");
   assert.equal(state.attempts[0].report.modelCalls[0].status, "responded");
   assert.equal(state.attempts[0].report.modelCalls[0].requestId, "old-response");
@@ -204,8 +212,9 @@ test("corrupt recovery contracts, history, and evidence cannot authorize another
   await assert.rejects(store.run(request, model, input, { recovery }));
   await assert.rejects(store.recover(request, model, input, decision(store)));
   const approved = decision(store);
-  const row = db.prepare("SELECT turn_json, report_json FROM small_hour_model_steps").get()!;
-  const originalTurn = JSON.parse(String(row.turn_json)), originalReport = JSON.parse(String(row.report_json));
+  const row = db.prepare("SELECT turn_json, report_json FROM small_hour_model_steps").get();
+  assert.ok(typeof row?.turn_json === "string" && typeof row.report_json === "string");
+  const originalTurn = JSON.parse(row.turn_json), originalReport = JSON.parse(row.report_json);
   const corruptions: Array<(turn: any, report: any) => void> = [
     turn => { turn.recovery.maxAttempts = 0; },
     turn => { turn.recovery.sideEffectFree = false; },
@@ -246,6 +255,7 @@ for (const stage of ["before-takeover", "after-takeover", "after-provider"]) {
     if (stage === "before-takeover") assert.equal(state.checkpoint, before.checkpoint);
     if (stage === "after-takeover") assert.equal(state.report.modelCalls.length, 0);
     if (stage === "after-provider") {
+      assert.ok(state.report.modelCalls[0]);
       assert.equal(state.report.modelCalls[0].status, "responded");
       assert.deepEqual(state.report.modelCalls[0].stop, { reason: "end_turn" });
     }

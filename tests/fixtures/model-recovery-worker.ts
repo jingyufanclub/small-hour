@@ -2,7 +2,9 @@ import { DatabaseSync } from "node:sqlite";
 import { EmptyMemorySource, SmallHourRuntime, StaticPersonaSource } from "../../src/index.js";
 import { SqliteModelStepStore } from "../../src/durable/model-steps.js";
 
-const [path, stage] = process.argv.slice(2), db = new DatabaseSync(path);
+const [path, stage] = process.argv.slice(2);
+if (!path || !stage) throw new Error("Expected database path and recovery stage");
+const db = new DatabaseSync(path);
 const store = new SqliteModelStepStore(db);
 const request = { scope: "app", id: "select", kind: "selection", version: "1", input: { id: "item-7" } };
 const input = { agentId: "app", input: "Select item-7.", allowedTools: [] };

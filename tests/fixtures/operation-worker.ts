@@ -3,11 +3,13 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { SqliteOperationStore } from "../../src/durable/sqlite.js";
 
+assert.ok(process.argv[2]);
 const db = new DatabaseSync(process.argv[2]);
 db.exec("PRAGMA busy_timeout = 5000");
 const store = new SqliteOperationStore(db);
 const start = once(process, "message");
-process.send!("ready");
+assert.ok(process.send);
+process.send("ready");
 await start;
 const result = store.commit({ scope: "wardrobe:owner-a", id: "save-1", kind: "save-outfit", version: "1",
   input: { itemIds: ["coat-7", "boots-2"], occasion: "studio" },
@@ -27,4 +29,5 @@ const result = store.commit({ scope: "wardrobe:owner-a", id: "save-1", kind: "sa
 });
 process.stdout.write(JSON.stringify(result));
 db.close();
-process.disconnect!();
+assert.ok(process.disconnect);
+process.disconnect();

@@ -123,7 +123,7 @@ test("a pending attempt blocks concurrent re-entry and exposes its provider stat
   const pending = app.steps.run(request, model, turn);
   await started;
   assert.equal(observer.steps.inspect(request)?.status, "started");
-  assert.equal(observer.steps.inspect(request)?.report.modelCalls[0].status, "unknown");
+  assert.equal(observer.steps.inspect(request)?.report.modelCalls[0]?.status, "unknown");
   try { await assert.rejects(observer.steps.run(request, model, turn), { code: "step_unresolved" }); }
   finally { release(); }
   await pending;
@@ -220,7 +220,7 @@ test("a failed progress write stops the tool loop before any following model cal
   } }, { tools: new ToolRegistry([{ name: "lookup", description: "Read", inputSchema: {}, mode: "read", parse: parseObject, execute: () => { reads++; return { id: "coat-7" }; } }]) });
   await assert.rejects(steps.run(request, model, { agentId: "owner-a", input: "Find the coat.", allowedTools: ["lookup"] }), { code: "checkpoint_failed" });
   assert.equal(reads, 1); assert.equal(calls, 1);
-  assert.equal(steps.inspect(request)?.report.toolCalls[0].status, "completed");
+  assert.equal(steps.inspect(request)?.report.toolCalls[0]?.status, "completed");
 });
 
 test("a choice accepted before a callback failure remains available without another choice call", async t => {
@@ -248,7 +248,7 @@ test("a failed pre-call checkpoint retains the fact that the provider never star
   let calls = 0;
   await assert.rejects(steps.run(request, runtime(choosingProvider(() => { calls++; })), turn), { code: "checkpoint_failed" });
   assert.equal(calls, 0);
-  assert.equal(steps.inspect(request)?.report.modelCalls[0].status, "not_started");
+  assert.equal(steps.inspect(request)?.report.modelCalls[0]?.status, "not_started");
 });
 
 test("a failed pre-tool checkpoint retains the fact that the application effect never started", async t => {
@@ -262,7 +262,7 @@ test("a failed pre-tool checkpoint retains the fact that the application effect 
   } }, { tools: new ToolRegistry([{ name: "save", description: "Save", inputSchema: {}, parse: parseObject, execute: () => { writes++; } }]) });
   await assert.rejects(steps.run(request, model, { agentId: "owner-a", input: "Save.", allowedTools: ["save"] }), { code: "checkpoint_failed" });
   assert.equal(writes, 0);
-  assert.equal(steps.inspect(request)?.report.toolCalls[0].status, "not_started");
+  assert.equal(steps.inspect(request)?.report.toolCalls[0]?.status, "not_started");
 });
 
 test("cancellation before entry starts neither a checkpoint nor a provider attempt", async t => {
@@ -347,14 +347,14 @@ test("cancellation preserves partial tool receipts and prevents implicit recover
     });
     context.recordReceipt("save-1"); return { id: "outfit-1" };
   } }]) });
-  const input = { agentId: "owner-a", input: "Save the selected outfit.", allowedTools: ["save"], signal: controller.signal };
-  await assert.rejects(steps.run(request, model, input), { code: "turn_aborted" });
+  const input = { agentId: "owner-a", input: "Save the selected outfit.", allowedTools: ["save"] };
+  await assert.rejects(steps.run(request, model, { ...input, signal: controller.signal }), { code: "turn_aborted" });
   const state = steps.inspect(request);
   assert.equal(state?.status, "failed");
-  assert.equal(state?.report.toolCalls[0].status, "completed");
+  assert.equal(state?.report.toolCalls[0]?.status, "completed");
   assert.deepEqual(state?.report.toolCalls[0].receiptIds, ["save-1"]);
-  assert.equal(state?.report.modelCalls[1].status, "unknown");
-  await assert.rejects(steps.run(request, model, { ...input, signal: undefined }), { code: "step_unresolved" });
+  assert.equal(state?.report.modelCalls[1]?.status, "unknown");
+  await assert.rejects(steps.run(request, model, input), { code: "step_unresolved" });
   assert.equal(db.prepare("SELECT count(*) n FROM outfits").get()?.n, 1);
   assert.equal(calls, 2);
 });
@@ -367,7 +367,7 @@ test("durable turns preserve allowlists and leave transient retries with the bou
   } }, { tools: new ToolRegistry([{ name: "save", description: "Save", inputSchema: {}, parse: parseObject, execute: () => { writes++; } }]), toolErrorMode: "throw" });
   await assert.rejects(steps.run(request, denied, { agentId: "owner-a", input: "Only inspect.", allowedTools: [] }));
   assert.equal(writes, 0);
-  assert.equal(steps.inspect(request)?.report.toolCalls[0].status, "not_started");
+  assert.equal(steps.inspect(request)?.report.toolCalls[0]?.status, "not_started");
   const retrying = runtime({ ...choosingProvider(), isRetryable: () => true, async complete(input) {
     if (++calls === 1) throw new Error("temporary connection failure");
     return choosingProvider().complete(input);
@@ -402,7 +402,7 @@ for (const stage of ["before-provider", "in-provider", "after-provider", "after-
       assert.equal(state?.status, "started");
       await assert.rejects(app.steps.run(identity, model, input), { code: "step_unresolved" });
       if (stage === "after-provider") {
-        assert.equal(state?.report.modelCalls[0].status, "responded");
+        assert.equal(state?.report.modelCalls[0]?.status, "responded");
         assert.deepEqual(state?.report.modelCalls[0].stop, { reason: "end_turn" });
       }
     }

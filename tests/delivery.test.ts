@@ -23,8 +23,8 @@ function gate() {
   return { promise, resolve };
 }
 function delivery(state: TaskState | undefined) {
-  assert.ok(state); const step = state.steps[0]; assert.equal(step.kind, "delivery");
-  if (step.kind !== "delivery") throw new Error("Expected delivery evidence");
+  const step = state?.steps[0];
+  assert.ok(step?.kind === "delivery", "Expected delivery evidence");
   return step.delivery;
 }
 function workflow(sink: DeliverySink, authorize: TaskWorkflow<DatabaseSync>["authorize"] = () => ({ status: "allow" })): TaskWorkflow<DatabaseSync> {
@@ -57,7 +57,7 @@ test("output staging shares the local effect transaction and dispatch requires i
   a.db.exec("BEGIN IMMEDIATE"); a.db.prepare("INSERT INTO effects VALUES (?)").run("effect-7");
   a.runner.enqueue(product, schedule); a.db.exec("COMMIT"); a.close();
   assert.equal(delivery(b.runner.inspect(product)).status, "queued");
-  assert.deepEqual(b.runner.inspect(product)?.steps[0].request, product);
+  assert.deepEqual(b.runner.inspect(product)?.steps[0]?.request, product);
   assert.equal((await b.runner.runNext())?.status, "completed");
   assert.equal(delivery(b.runner.inspect(product)).status, "accepted");
   assert.equal(b.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
@@ -107,9 +107,11 @@ test("failed output staging rolls back the local effect and receipt while retain
   app.runner.enqueue(task, { ...schedule, concurrencyScope: "creation:7" });
   assert.equal((await app.runner.runNext())?.status, "failed"); app.close();
   const reopened = f.open([creation, sink]);
-  assert.equal(reopened.runner.inspect(task)?.steps[0].status, "completed");
-  assert.equal((reopened.runner.inspect(task)?.steps[0].result as { output: string }).output, product.input.result.text);
-  assert.equal(reopened.runner.inspect(task)?.steps[1].status, "not_started");
+  const saved = reopened.runner.inspect(task);
+  const compose = saved?.steps[0];
+  assert.ok(compose?.kind === "model" && compose.status === "completed");
+  assert.equal(compose.result.output, product.input.result.text);
+  assert.equal(saved?.steps[1]?.status, "not_started");
   assert.equal(reopened.db.prepare("SELECT count(*) n FROM effects").get()?.n, 0);
   assert.equal(reopened.db.prepare("SELECT count(*) n FROM small_hour_operation_receipts").get()?.n, 0);
   assert.equal(reopened.runner.inspect(product), undefined);
@@ -199,6 +201,7 @@ test("confirmation needs receipt-bound evidence and cannot be inferred from prov
   const f = fixture(t), app = f.open([workflow({ idempotency: "none", async send() { return accepted; } })]);
   app.runner.enqueue(product, schedule); await app.runner.runNext();
   const state = delivery(app.runner.inspect(product)); assert.equal(state.status, "accepted");
+  assert.ok(state.attempts[0]);
   const attemptId = state.attempts[0].id;
   assert.throws(() => app.runner.recordDeliveryOutcome(product, { attemptId: "unrelated", outcome: accepted }));
   assert.throws(() => app.runner.recordDeliveryOutcome(product, { attemptId, outcome: { ...accepted, receipt: { ...accepted.receipt, id: "different" } } }));
@@ -257,10 +260,11 @@ test("receipt inspection preserves the strongest confirmation across idempotent 
   const app = f.open([workflow({ idempotency: "key", async send() { if (++sends === 1) throw new Error("lost response"); return accepted; } })]);
   app.runner.enqueue(product, schedule); await app.runner.runNext(); await app.runner.retryDelivery(product);
   const attempts = delivery(app.runner.inspect(product)).attempts;
+  assert.ok(attempts[0] && attempts[1]);
   app.runner.recordDeliveryOutcome(product, { attemptId: attempts[0].id, outcome: { ...accepted, status: "confirmed", confirmation: { level: "device", evidence: "device-7" } } });
   app.runner.recordDeliveryOutcome(product, { attemptId: attempts[1].id, outcome: { ...accepted, status: "confirmed", confirmation: { level: "user", evidence: "user-7" } } });
   const state = delivery(app.runner.inspect(product)); assert.equal(state.status, "confirmed");
-  if (state.status === "confirmed") assert.equal(state.confirmation.level, "user");
+  assert.equal(state.confirmation.level, "user");
 });
 
 test("class-based sinks retain their methods and instance state", async t => {
@@ -279,7 +283,9 @@ test("exhausted sends stay uncertain until receipt evidence arrives and never ex
   const app = f.open([workflow({ idempotency: "key", async send() { sends++; throw new Error("lost response"); } })]);
   app.runner.enqueue(product, { ...schedule, maxAttempts: 1 }); await app.runner.runNext();
   assert.equal((await app.runner.retryDelivery(product))?.status, "uncertain"); assert.equal(sends, 1);
-  const attemptId = delivery(app.runner.inspect(product)).attempts[0].id;
+  const attempt = delivery(app.runner.inspect(product)).attempts[0];
+  assert.ok(attempt);
+  const attemptId = attempt.id;
   app.runner.recordDeliveryOutcome(product, { attemptId, outcome: accepted });
   assert.equal((await app.runner.retryDelivery(product))?.status, "completed"); assert.equal(sends, 1);
 });
@@ -299,7 +305,7 @@ test("current authorization replaces an earlier safe deferral in delivery inspec
   const app = f.open([definition]); app.runner.enqueue(product, schedule); await app.runner.runNext();
   allowed = false; f.advance(200); const result = await app.runner.runNext();
   assert.equal(result?.status, "rejected"); assert.equal(delivery(result).status, "rejected"); assert.equal(sends, 1);
-  assert.equal(delivery(result).attempts[0].outcome.status, "deferred");
+  assert.equal(delivery(result).attempts[0]?.outcome.status, "deferred");
 });
 
 for (const idempotency of ["key", "none"] as const) test(`process death after remote acceptance preserves ${idempotency} sink recovery rules`, async t => {
@@ -390,7 +396,7 @@ test("an authorization status and due time survive a reason shared with a prior 
     : policy === 1 ? { status: "deferred", reason: deferred.reason, dueAt: 500 } : { status: "rejected", reason: deferred.reason });
   const app = f.open([definition]); app.runner.enqueue(product, schedule); await app.runner.runNext();
   policy = 1; f.advance(200); const postponed = delivery(await app.runner.runNext());
-  assert.equal(postponed.status, "deferred"); if (postponed.status === "deferred") assert.equal(postponed.dueAt, 500);
+  assert.equal(postponed.status, "deferred"); assert.equal(postponed.dueAt, 500);
   policy = 2; f.advance(500); assert.equal(delivery(await app.runner.runNext()).status, "rejected"); assert.equal(sends, 1);
 });
 
