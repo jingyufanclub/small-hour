@@ -30,12 +30,13 @@ for (const kind of ["anthropic", "openai", "compatible"] as const) test(`${kind}
   const result = await app.turn({ agentId: "agent", input: "selected input", maxTokens: 77 });
   const requests = events.filter(event => event.type === "model.request" && event.format === "provider");
   assert.equal(requests.length, 1);
-  assert.ok(requests[0].content?.status === "captured");
+  assert.ok(requests[0]?.content?.status === "captured");
   assert.deepEqual(requests[0].content.value, sent[0]);
   const response = events.find(event => event.type === "model.response" && event.format === "provider");
   assert.ok(response?.content?.status === "captured");
   assert.equal((response.content.value as any).model, "resolved-model");
   assert.equal(response.spanId, requests[0].spanId);
+  assert.ok(result.usage[0]);
   assert.equal(result.usage[0].model, "resolved-model");
   assert.doesNotMatch(JSON.stringify(events), /test-secret-key|authorization|x-api-key/);
 });

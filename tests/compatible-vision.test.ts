@@ -45,6 +45,7 @@ test("local vision preserves both images through HTTP and a tool continuation wi
   assert.equal(result.status, "reply"); assert.equal(reads, 1);
   assert.equal(bodies.length, 2);
   for (const body of bodies) assert.deepEqual(body.messages[1], { role: "user", content: wire });
+  assert.ok(bodies[1]);
   assert.deepEqual(bodies[1].messages.slice(2), [native, { role: "tool", tool_call_id: "lookup-7", content: '{"available":true}' }]);
   assert.deepEqual(events, ["admit", "http", "record", "admit", "http", "record"]);
   assert.deepEqual(result.modelCalls.map(call => [call.status, call.requestId]), [["responded", "request-1"], ["responded", "request-2"]]);

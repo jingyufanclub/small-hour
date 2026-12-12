@@ -9,7 +9,7 @@ import { EmptyMemorySource, RuntimeError, SmallHourRuntime, StaticPersonaSource,
 import { SqliteModelCallStore, type ModelSpendDecision, type ModelSpendDenial, type ModelSpendPolicy } from "../src/durable/sqlite.js";
 
 const input = { agentId: "app", input: "Private input that must not enter spending records.", allowedTools: [], maxTokens: 32 };
-const scopeIds = ["app:period", "owner:authenticated:period"];
+const scopeIds: [string, string] = ["app:period", "owner:authenticated:period"];
 const usage = { model: "priced", freshInputTokens: 2, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 1 };
 const response = { content: [{ type: "text" as const, text: "Processed." }], stopReason: "end_turn" as const, usage };
 const quoted = { scopes: scopeIds.map(scope => ({ scope, limit: 10 })), amount: 5, pricing: { revision: "prices-v1" } };
@@ -47,7 +47,8 @@ test("an unpriced policy denial survives reopen with identity, scopes and eviden
     assert.ok(error instanceof RuntimeError); assert.equal(error.code, "model_call_denied"); failure = error; return true;
   });
   assert.equal(calls, 0); assert.equal(offered, 1);
-  const report = failure!.report!;
+  const report = failure?.report;
+  assert.ok(report?.modelCalls[0]);
   assert.equal(report.modelCalls.length, 1); assert.equal(report.modelCalls[0].status, "not_started");
   const callId = report.modelCalls[0].callId, before = first.spend.inspect(callId);
   assert.ok(before);
@@ -84,6 +85,7 @@ test("denials cannot be settled, reconciled or reused as permission when pricing
   const result = await runtime(spend, { name: "fixture", model: "priced", async complete() { calls++; return response; } },
     { quote: () => quoted, charge: () => 3 }).turn(input);
   assert.equal(calls, 1); assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 2);
+  assert.ok(result.modelCalls[0]);
   assert.deepEqual(spend.inspect(result.modelCalls[0].callId)?.quote, quoted);
   for (const scope of scopeIds) assert.equal(spend.inspectBudget(scope).totalAmount, 3);
 });

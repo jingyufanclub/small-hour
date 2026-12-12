@@ -42,11 +42,12 @@ test("a retried decision retains both calls, their actual context and one charge
     } }).turn(input);
   db.close(); db = new DatabaseSync(path);
   const reopened = new SqliteModelCallStore(db);
-  const saved = result.modelCalls.map(call => reopened.inspect(call.callId)!);
+  const saved = result.modelCalls.map(call => reopened.inspect(call.callId));
   assert.equal(saved.length, 2);
-  assert.deepEqual(saved.map(call => call.status), ["rejected", "accepted"]);
+  assert.ok(saved[0] && saved[1]);
+  assert.deepEqual(saved.map(call => call?.status), ["rejected", "accepted"]);
   assert.equal(saved[0].request.status, "captured");
-  assert.equal(captured<ModelCallRequest>(saved[0].request).system[0].text, "Choose using the supplied taste.");
+  assert.equal(captured<ModelCallRequest>(saved[0].request).system[0]?.text, "Choose using the supplied taste.");
   assert.deepEqual(captured<ModelCallRequest>(saved[0].request).messages, [{ role: "assistant", content: "Earlier choice: red." }, { role: "user", content: input.input }]);
   assert.deepEqual(saved[1].request, saved[0].request);
   assert.deepEqual(saved[1].attributes, { workflow: "selection", promptVersion: "1", sourceId: "source-1" });
@@ -54,9 +55,9 @@ test("a retried decision retains both calls, their actual context and one charge
   assert.equal(saved[0].failure?.code, "provider_failed");
   assert.equal(saved[0].response, null);
   assert.equal(saved[1].failure, null);
-  assert.equal(saved[1].checks.output.verdict, "accepted");
-  assert.ok(saved[0].finishedAt! >= saved[0].createdAt!);
-  assert.deepEqual(saved.map(call => call.context.trace?.traceId), [input.trace.traceId, input.trace.traceId]);
+  assert.equal(saved[1].checks.output?.verdict, "accepted");
+  assert.ok(saved[0].finishedAt !== null && saved[0].createdAt !== null && saved[0].finishedAt >= saved[0].createdAt);
+  assert.deepEqual(saved.map(call => call?.context.trace?.traceId), [input.trace.traceId, input.trace.traceId]);
   assert.notEqual(saved[0].context.trace?.spanId, saved[1].context.trace?.spanId);
   assert.equal(JSON.stringify(saved).includes("private provider error payload"), false);
   assert.deepEqual(reopened.inspectBudget("household"), { acceptedAmount: 3, reservedAmount: 0, unknownAmount: 0, totalAmount: 3 });
@@ -64,6 +65,7 @@ test("a retried decision retains both calls, their actual context and one charge
   const newer = await runtime(new SqliteModelCallStore(db, { content: { maxBytes: 16_384 } }), {
     name: "provider", model: "model-b", async complete() { return { ...response, usage: { ...usage, model: "model-b" } }; },
   }).turn({ ...input, turnId: "selection-2" });
+  assert.ok(newer.modelCalls[0]);
   assert.equal(reopened.inspect(newer.modelCalls[0].callId)?.context.model, "model-b");
   assert.deepEqual(result.modelCalls.map(call => reopened.inspect(call.callId)), saved);
   assert.equal(reopened.inspectBudget("household").totalAmount, 6);
@@ -83,17 +85,20 @@ test("an invalid model selection remains inspectable while a recovered accepted 
   } } };
   const options = { recovery: { sideEffectFree: true as const, maxAttempts: 2, maxModelCalls: 2 } };
   await assert.rejects(steps.run(request, runner, turn, options), { code: "structured_output_invalid" });
-  const failed = steps.inspect(request)!;
-  const rejected = store.inspect(failed.report.modelCalls[0].callId)!;
+  const failed = steps.inspect(request);
+  assert.ok(failed?.report.modelCalls[0]);
+  const rejected = store.inspect(failed.report.modelCalls[0].callId);
+  assert.ok(rejected);
   assert.deepEqual(captured<ProviderResponse>(rejected.response).content[0], { type: "text", text: '{"selection":"missing"}' });
-  assert.equal(rejected.checks.structured_output.verdict, "rejected");
+  assert.equal(rejected.checks.structured_output?.verdict, "rejected");
   assert.equal(rejected.chargedAmount, 3);
   const recovered = await steps.recover(request, runner, turn, { action: "retry", checkpoint: failed.checkpoint,
     reason: "Invalid selection", evidence: { offered: ["blue"] } });
   const replay = await steps.run(request, runner, turn, options);
   assert.equal(replay.replayed, true); assert.deepEqual(replay.result, recovered.result);
   assert.equal(calls, 2); assert.equal(store.inspectBudget("household").totalAmount, 6);
-  assert.equal((store.inspect(recovered.result.modelCalls[0].callId)!).checks.structured_output.verdict, "accepted");
+  assert.ok(recovered.result.modelCalls[0]);
+  assert.equal(store.inspect(recovered.result.modelCalls[0].callId)?.checks.structured_output?.verdict, "accepted");
 });
 
 test("denied calls retain the proposed input and reason without dispatch while disabled capture keeps content out of storage", async t => {
@@ -107,17 +112,21 @@ test("denied calls retain the proposed input and reason without dispatch while d
   const id = String(db.prepare("SELECT call_id FROM model_calls").get()!.call_id);
   const record = store.inspect(id)!;
   assert.equal(dispatched, 0); assert.equal(record.denial?.reason, "paused");
-  assert.equal(captured<ModelCallRequest>(record.request).messages[0].content, input.input);
+  assert.equal(captured<ModelCallRequest>(record.request).messages[0]?.content, input.input);
   assert.equal(record.response, null); assert.equal(record.chargedAmount, 0);
   const privateStore = new SqliteModelCallStore(db);
   const result = await runtime(privateStore, provider).turn({ ...input, turnId: "private", input: "Private example." });
-  const privateCall = privateStore.inspect(result.modelCalls[0].callId)!;
+  assert.ok(result.modelCalls[0]);
+  const privateCall = privateStore.inspect(result.modelCalls[0].callId);
+  assert.ok(privateCall);
   assert.deepEqual(privateCall.request, { status: "omitted", reason: "disabled" });
   assert.deepEqual(privateCall.response, { status: "omitted", reason: "disabled" });
   assert.equal(JSON.stringify(privateCall).includes("Private example."), false);
   const limited = new SqliteModelCallStore(db, { content: { maxBytes: 1 } });
   const large = await runtime(limited, provider).turn({ ...input, turnId: "large" });
-  const omitted = limited.inspect(large.modelCalls[0].callId)!;
+  assert.ok(large.modelCalls[0]);
+  const omitted = limited.inspect(large.modelCalls[0].callId);
+  assert.ok(omitted);
   assert.equal(omitted.request.status, "omitted");
   assert.ok(omitted.request.status === "omitted" && omitted.request.reason === "size_limit");
   assert.ok(omitted.request.bytes > omitted.request.maxBytes);
@@ -127,7 +136,7 @@ test("denied calls retain the proposed input and reason without dispatch while d
 test("uncapturable provider content does not prevent a successful response from settling its charge", async t => {
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
   for (const content of [undefined, { maxBytes: 16_384 }]) {
-    const store = new SqliteModelCallStore(db, { content }); store.initialize();
+    const store = new SqliteModelCallStore(db, content ? { content } : {}); store.initialize();
     let calls = 0;
     const runner = new SmallHourRuntime({ persona: new StaticPersonaSource("Use the read tool."), memory: new EmptyMemorySource(),
       modelCalls: store.hooks(policy), tools: new ToolRegistry([{ name: "read", description: "Read available information",
@@ -142,13 +151,15 @@ test("uncapturable provider content does not prevent a successful response from 
     const result = await runner.turn({ ...input, turnId: content ? "uncapturable" : "disabled", allowedTools: ["read"] });
     assert.equal(calls, 2);
     assert.equal(result.status, "reply");
-    const saved = store.inspect(result.modelCalls[0].callId)!;
+    assert.ok(result.modelCalls[0] && result.modelCalls[1]);
+    const saved = store.inspect(result.modelCalls[0].callId);
+    assert.ok(saved);
     assert.equal(saved.status, "accepted");
     assert.equal(saved.chargedAmount, 3);
     assert.deepEqual(saved.response, content
       ? { status: "unavailable", reason: "serialization_failed" }
       : { status: "omitted", reason: "disabled" });
-    assert.deepEqual(store.inspect(result.modelCalls[1].callId)!.request, saved.response);
+    assert.deepEqual(store.inspect(result.modelCalls[1].callId)?.request, saved.response);
     assert.equal(store.inspectBudget("household").reservedAmount, 0);
   }
 });
@@ -190,13 +201,13 @@ test("an application can preserve an accepted result with unsettled accounting a
       verdicts.push(check.verdict);
       hooks.check(callId, check, accounting);
     }, record: (...args) => {
-      try { hooks.record(...args); } catch { return "unrecorded" as const; }
+      try { return hooks.record(...args); } catch { return "unrecorded" as const; }
     } } });
   const request = { scope: "app", id: "accepted-reply", kind: "reply", version: "1", input: {} };
   const result = await steps.run(request, runner, input);
   assert.equal(result.result.status, "reply");
   assert.deepEqual(verdicts, ["accepted"], "independent evidence sinks still receive the verdict");
-  assert.equal(result.result.modelCalls[0].accounting, "unrecorded");
+  assert.equal(result.result.modelCalls[0]?.accounting, "unrecorded");
   assert.equal(calls.inspectBudget("household").reservedAmount, 10);
   const reopened = new SqliteModelStepStore(db);
   const replay = await reopened.run(request, runner, input);
@@ -221,7 +232,7 @@ test("unsettled failed calls stop automatic retries and keep their held allowanc
       async complete() { dispatched++; throw new Error("connection interrupted"); } },
     retry: { attempts: 3, delayMs: () => 0 },
     modelCalls: { admit: hooks.admit, check: hooks.check, record: (...args) => {
-      try { hooks.record(...args); } catch { return "unrecorded" as const; }
+      try { return hooks.record(...args); } catch { return "unrecorded" as const; }
     } } });
   await assert.rejects(runner.turn(input), (error: any) => {
     assert.equal(dispatched, 1, "a host must reconcile the unsettled failure before another paid attempt");

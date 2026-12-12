@@ -16,7 +16,7 @@ const png: ImagePart = { type: "image", mediaType: "image/png",
 const jpeg: ImagePart = { type: "image", mediaType: "image/jpeg",
   data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]).toString("base64") };
 const second: ImagePart = { ...png, data: Buffer.from([...Buffer.from(png.data, "base64"), 0]).toString("base64") };
-const mixed = (): InputPart[] => [{ type: "text", text: "Compare the supplied images in order." },
+const mixed = (): [InputPart, ImagePart, InputPart, ImagePart] => [{ type: "text", text: "Compare the supplied images in order." },
   { ...png }, { type: "text", text: "Second image:" }, { ...second }];
 const request: OperationRequest = { scope: "app", id: "compare-1", kind: "compare-images", version: "1", input: { itemIds: ["item-a", "item-b"] } };
 const recovery = { sideEffectFree: true as const, maxAttempts: 3, maxModelCalls: 3 };
@@ -44,7 +44,7 @@ function decision(store: SqliteModelStepStore): ModelStepRecoveryDecision {
     reason: "The prior response was incomplete.", evidence: { authorization: "current", reviewId: "review-1" } };
 }
 function changedInputs(): InputPart[][] {
-  const bytes = mixed(); (bytes[1] as ImagePart).data = second.data;
+  const bytes = mixed(); bytes[1].data = second.data;
   const order = mixed(); [order[1], order[3]] = [order[3], order[1]];
   const mime = mixed(); mime[1] = { ...jpeg };
   return [bytes, order, mime];
@@ -94,7 +94,7 @@ test("completed image checkpoints reject changed bytes, order, or media type thr
     await assert.rejects(store.run(request, model, turn(changed), { recovery }), { code: "contract_conflict" });
     await assert.rejects(store.recover(request, model, turn(changed), decision(store)), { code: "contract_conflict" });
   }
-  const malformed = mixed(); (malformed[1] as ImagePart).mediaType = "image/jpeg";
+  const malformed = mixed(); malformed[1].mediaType = "image/jpeg";
   await assert.rejects(store.run(request, model, turn(malformed), { recovery }), { code: "invalid_request" });
   await assert.rejects(store.recover(request, model, turn(malformed), decision(store)), { code: "invalid_request" });
   assert.deepEqual(store.inspect(request), before); assert.equal(calls, 1);
@@ -116,7 +116,7 @@ test("incomplete image work requires an explicit decision for the same images af
     await assert.rejects(reopened.store.run(request, model, turn(changed), { recovery }), { code: "contract_conflict" });
     await assert.rejects(reopened.store.recover(request, model, turn(changed), selected), { code: "contract_conflict" });
   }
-  const malformed = mixed(); (malformed[1] as ImagePart).mediaType = "image/jpeg";
+  const malformed = mixed(); malformed[1].mediaType = "image/jpeg";
   await assert.rejects(reopened.store.run(request, model, turn(malformed), { recovery }), { code: "invalid_request" });
   await assert.rejects(reopened.store.recover(request, model, turn(malformed), selected), { code: "invalid_request" });
   assert.deepEqual(reopened.store.inspect(request), before); assert.equal(calls, 1);
@@ -229,7 +229,7 @@ test("task recovery preserves a prior local effect and exact images before stagi
   const runner = new SqliteTaskRunner(app.db, [workflow], { leaseMs: 100, now: () => 100 }); runner.initialize();
   const schedule = { concurrencyScope: "app", dueAt: 100, maxAttempts: 5 }; runner.enqueue(request, schedule);
   const first = (await runner.runNext())!; assert.equal(first.status, "uncertain");
-  assert.equal(first.steps[2].status, "not_started"); assert.equal(await runner.runNext(), undefined);
+  assert.equal(first.steps[2]?.status, "not_started"); assert.equal(await runner.runNext(), undefined);
   assert.deepEqual(app.db.prepare("SELECT body FROM effects").all().map(row => row.body), ["saved item IDs"]);
   const modelStep = first.steps.find(step => step.kind === "model" && step.status === "unresolved"); assert.ok(modelStep?.model);
   const selected = { stepId: modelStep.id, action: "retry" as const, checkpoint: modelStep.model.checkpoint,
@@ -242,5 +242,5 @@ test("task recovery preserves a prior local effect and exact images before stagi
   assert.equal(resumed.enqueue(request, schedule).status, "completed"); assert.equal(await resumed.runNext(), undefined);
   await assert.rejects(resumed.retryModel(request, selected), { code: "task_changed" }); assert.equal(calls, 2);
   const completed: TaskState = resumed.inspect(request)!;
-  assert.equal(completed.steps[1].model?.attempts.length, 2);
+  assert.equal(completed.steps[1]?.model?.attempts.length, 2);
 });

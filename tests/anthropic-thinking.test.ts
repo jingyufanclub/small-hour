@@ -36,9 +36,11 @@ for (const effort of [undefined, "low", "medium", "high", "xhigh", "max"] as con
     const result = await runtime.turn({ agentId: "app", input: "Process.", maxTokens: 2_048 });
     assert.equal(result.status, "reply");
     assert.equal(requests.length, 1);
+    assert.ok(requests[0]);
     assert.deepEqual(requests[0].thinking, { type: "adaptive" });
     assert.equal(requests[0].max_tokens, 2_048);
     assert.deepEqual(requests[0].output_config, effort ? { effort } : undefined);
+    assert.ok(result.usage[0]);
     assert.equal(result.usage[0].outputTokens, 8);
   });
 }
@@ -51,6 +53,7 @@ test("adaptive effort and the application structured schema both reach the provi
   const result = await runtime.turn({ agentId: "app", input: "Select item-7.", maxTokens: 1_024,
     structuredOutput: { schema, parse: value => { assert.deepEqual(value, { selectedId: "item-7" }); return value; } } });
   assert.deepEqual(result.value, { selectedId: "item-7" });
+  assert.ok(requests[0]);
   assert.deepEqual(requests[0].thinking, { type: "adaptive" });
   assert.deepEqual(requests[0].output_config, { effort: "medium", format: { type: "json_schema", schema } });
   assert.equal(requests[0].tools, undefined);
@@ -77,12 +80,14 @@ test("adaptive tool calls preserve signed thinking and exact tool IDs through th
   const result = await runtime.turn({ allowedTools: ["read_item"], agentId: "app", input: "Read item-7.", maxTokens: 2_048 });
   assert.equal(reads, 1);
   assert.equal(requests.length, 2);
+  assert.ok(requests[1]);
   assert.deepEqual(requests[1].messages[1], { role: "assistant", content: first });
   assert.deepEqual(requests[1].messages[2], { role: "user", content: [{ type: "tool_result", tool_use_id: "tool-call-7",
     content: '{"itemId":"item-7","label":"Selected item"}' }] });
   assert.deepEqual(requests.map(request => [request.thinking, request.output_config, request.max_tokens]),
     [[{ type: "adaptive" }, { effort: "high" }, 2_048], [{ type: "adaptive" }, { effort: "high" }, 2_048]]);
   assert.equal(result.status, "reply");
+  assert.ok(result.toolCalls[0]);
   assert.equal(result.toolCalls[0].id, "tool-call-7");
   assert.equal(result.usage.reduce((total, usage) => total + usage.outputTokens, 0), 16);
 });
@@ -115,6 +120,7 @@ test("provider configuration remains fixed when callers mutate their original ad
   thinking.effort = "max";
   configuration.thinking = { type: "adaptive", effort: "low" };
   await runtime.turn({ agentId: "app", input: "Process." });
+  assert.ok(requests[0]);
   assert.deepEqual(requests[0].thinking, { type: "adaptive" });
   assert.deepEqual(requests[0].output_config, { effort: "medium" });
 });
@@ -123,9 +129,11 @@ test("legacy manual thinking retains its additional allowance and unconfigured c
   const { runtime, requests } = transport([message(), message()]);
   await runtime.turn({ agentId: "app", input: "Process.", maxTokens: 512, thinking: { budgetTokens: 1_024 } });
   await runtime.turn({ agentId: "app", input: "Process.", maxTokens: 512 });
+  assert.ok(requests[0]);
   assert.equal(requests[0].max_tokens, 1_536);
   assert.deepEqual(requests[0].thinking, { type: "enabled", budget_tokens: 1_024 });
   assert.equal(requests[0].output_config, undefined);
+  assert.ok(requests[1]);
   assert.equal(requests[1].max_tokens, 512);
   assert.equal(requests[1].thinking, undefined);
   assert.equal(requests[1].output_config, undefined);
@@ -157,11 +165,13 @@ test("adaptive calls share spending admission and completed replay preserves the
   } };
   const input = { agentId: "app", input: "Process.", allowedTools: [], maxTokens: 16 };
   const first = await steps.run(request, runtime, input);
+  assert.ok(requests[0]);
   assert.deepEqual(requests[0].thinking, { type: "adaptive" });
   assert.equal(requests[0].max_tokens, 16);
   assert.equal(spend.inspectBudget("app:budget").totalAmount, 20);
-  const saved = spend.inspect(first.result.modelCalls[0].callId)!;
-  assert.ok(saved.quote);
+  assert.ok(first.result.modelCalls[0]);
+  const saved = spend.inspect(first.result.modelCalls[0].callId);
+  assert.ok(saved?.quote);
   assert.equal(saved.quote.amount, 28);
   assert.equal(saved.chargedAmount, 20);
   const replay = await steps.run(request, runtime, input);
