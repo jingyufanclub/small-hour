@@ -96,6 +96,7 @@ test("allows reads before a required choice", async () => {
   });
   assert.deepEqual(result.choice, { choice: "rest" });
   assert.equal(result.status, "reply");
+  assert.ok(provider.calls[1]);
   assert.deepEqual(provider.calls[1].messages.at(-1), { role: "user", content: [
     { type: "tool_result", toolUseId: "tool-1", content: '{"weather":"rain"}' },
   ] });

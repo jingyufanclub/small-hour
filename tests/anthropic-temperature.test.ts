@@ -32,6 +32,7 @@ for (const temperature of [undefined, 0, 0.5, 1]) {
       structuredOutput: { schema, parse: value => { assert.deepEqual(value, { selectedId: "item-2" }); return value; } } });
     assert.deepEqual(result.value, { selectedId: "item-2" });
     assert.equal(requests.length, 1);
+    assert.ok(requests[0]);
     assert.equal(requests[0].temperature, temperature);
     assert.equal(Object.hasOwn(requests[0], "temperature"), temperature !== undefined);
     assert.equal(requests[0].max_tokens, 512);

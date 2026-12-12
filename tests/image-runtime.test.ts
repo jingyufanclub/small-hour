@@ -188,7 +188,8 @@ test("callbacks cannot change image bytes across a real host tool round trip", a
   const supplied = parts(), expected = structuredClone(supplied), seen: ProviderMessage[][] = [], callbacks: string[] = [];
   const inspectContext = (name: string, context: TurnContext) => {
     callbacks.push(name);
-    const selected = context.input as unknown as Part[];
+    const selected = context.input;
+    assert.ok(typeof selected !== "string" && selected[1]?.type === "image" && selected[2]?.type === "image");
     Reflect.set(selected[1], "data", "replacement");
     Reflect.set(selected, "0", selected[2]);
   };
@@ -208,8 +209,10 @@ test("callbacks cannot change image bytes across a real host tool round trip", a
   const result = await app.turn({ ...input(supplied), allowedTools: ["lookup"] });
   assert.deepEqual(callbacks, ["persona", "memory", "admit", "tool", "admit", "output"]);
   assert.deepEqual(seen[0], [message(expected)]);
+  assert.ok(seen[1]);
   assert.deepEqual(seen[1][0], message(expected));
   assert.deepEqual(seen[1].at(-1), message([{ type: "tool_result", toolUseId: "lookup-1", content: '{"id":"item-7","state":"available"}' }]));
+  assert.ok(result.toolCalls[0]);
   assert.equal(result.toolCalls[0].id, "lookup-1");
   assert.equal(result.toolCalls[0].status, "completed");
   assert.equal(result.status, "reply");
