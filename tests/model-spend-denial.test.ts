@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import { EmptyMemorySource, RuntimeError, SmallHourRuntime, StaticPersonaSource,
   type ModelCallContext, type ModelCallRecord, type ModelProvider } from "../src/index.js";
 import { SqliteModelCallStore, type ModelSpendDecision, type ModelSpendDenial, type ModelSpendPolicy } from "../src/durable/sqlite.js";
@@ -25,24 +25,21 @@ function runtime(spend: SqliteModelCallStore, provider: ModelProvider, p = polic
   return new SmallHourRuntime({ persona: new StaticPersonaSource("Process supplied work."), memory: new EmptyMemorySource(),
     provider, modelCalls: spend.hooks(p), retry: { attempts: 3, delayMs: () => 0 } });
 }
-function fixture(t: TestContext) {
-  const directory = mkdtempSync(join(tmpdir(), "small-hour-denial-")), path = join(directory, "app.sqlite");
-  const connections = new Set<DatabaseSync>();
-  const open = () => {
-    const db = new DatabaseSync(path); connections.add(db); db.exec("PRAGMA foreign_keys = ON");
-    const spend = new SqliteModelCallStore(db); spend.initialize();
-    return { db, spend, close: () => { db.close(); connections.delete(db); } };
-  };
-  t.after(() => { for (const db of connections) db.close(); rmSync(directory, { recursive: true, force: true }); });
-  return { open };
+function initialize(db: DatabaseSync) {
+  db.exec("PRAGMA foreign_keys = ON");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  return spend;
 }
-
-test("an unpriced policy denial survives reopen with identity, scopes and evidence but no invented quote", async t => {
-  const app = fixture(t), first = app.open(), selected = denial(); let calls = 0, offered = 0;
+test("an unpriced policy denial survives reopen with identity, scopes and evidence but no invented quote", async () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), "small-hour-denial-"));
+  const path = join(directory.path, "app.sqlite");
+  using original = new DatabaseSync(path);
+  const first = initialize(original), selected = denial(); let calls = 0, offered = 0;
   const p = policy(selected), getDecision = p.quote;
   p.quote = call => { offered++; return getDecision(call); };
   let failure: RuntimeError | undefined;
-  await assert.rejects(runtime(first.spend, { name: "fixture", model: "unpriced", isRetryable: () => true,
+  await assert.rejects(runtime(first, { name: "fixture", model: "unpriced", isRetryable: () => true,
     async complete() { calls++; return response; } }, p).turn(input), error => {
     assert.ok(error instanceof RuntimeError); assert.equal(error.code, "model_call_denied"); failure = error; return true;
   });
@@ -50,27 +47,30 @@ test("an unpriced policy denial survives reopen with identity, scopes and eviden
   const report = failure?.report;
   assert.ok(report?.modelCalls[0]);
   assert.equal(report.modelCalls.length, 1); assert.equal(report.modelCalls[0].status, "not_started");
-  const callId = report.modelCalls[0].callId, before = first.spend.inspect(callId);
+  const callId = report.modelCalls[0].callId, before = first.inspect(callId);
   assert.ok(before);
   assert.deepEqual(before.context, { agentId: input.agentId, turnId: report.turnId, callId, provider: "fixture", model: "unpriced",
     attempt: 1, hop: 1, maxTokens: 32, trace: report.modelCalls[0].trace });
   assert.deepEqual(before, { ...before, status: "denied", quote: null, denial: selected, chargedAmount: 0, record: null, resolution: null });
   assert.ok(Number.isSafeInteger(before.createdAt)); assert.equal(before.updatedAt, before.createdAt);
-  const row = first.db.prepare("SELECT * FROM model_calls WHERE call_id = ?").get(callId)!;
+  const row = original.prepare("SELECT * FROM model_calls WHERE call_id = ?").get(callId)!;
   assert.equal(row.reserved_amount, 0); assert.equal(row.charged_amount, 0);
   assert.deepEqual(JSON.parse(String(row.budget_decision)), selected);
   assert.equal(String(row.identity).includes(input.input), false);
   selected.reason = "changed"; selected.scopes.push("untrusted");
-  first.close(); const reopened = app.open();
-  assert.deepEqual(reopened.spend.inspect(callId), before);
+  original.close();
+  using second = new DatabaseSync(path);
+  const reopened = initialize(second);
+  assert.deepEqual(reopened.inspect(callId), before);
   for (const scope of scopeIds) {
-    assert.ok(reopened.db.prepare("SELECT call_id FROM model_call_budgets WHERE call_id = ? AND budget_key = ?").get(callId, scope));
-    assert.deepEqual(reopened.spend.inspectBudget(scope), { acceptedAmount: 0, reservedAmount: 0, unknownAmount: 0, totalAmount: 0 });
+    assert.ok(second.prepare("SELECT call_id FROM model_call_budgets WHERE call_id = ? AND budget_key = ?").get(callId, scope));
+    assert.deepEqual(reopened.inspectBudget(scope), { acceptedAmount: 0, reservedAmount: 0, unknownAmount: 0, totalAmount: 0 });
   }
 });
 
-test("denials cannot be settled, reconciled or reused as permission when pricing becomes available", async t => {
-  const { db, spend } = fixture(t).open(), call = context("denied-call"), hooks = spend.hooks(policy());
+test("denials cannot be settled, reconciled or reused as permission when pricing becomes available", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = initialize(db), call = context("denied-call"), hooks = spend.hooks(policy());
   assert.equal(await hooks.admit!(call), false);
   const before = spend.inspect(call.callId);
   const measured: ModelCallRecord = { callId: call.callId, provider: call.provider, attempt: 1, hop: 0,
@@ -90,8 +90,9 @@ test("denials cannot be settled, reconciled or reused as permission when pricing
   for (const scope of scopeIds) assert.equal(spend.inspectBudget(scope).totalAmount, 3);
 });
 
-test("invalid and mixed policy decisions never save a denial or dispatch", async t => {
-  const { db, spend } = fixture(t).open(); let calls = 0;
+test("invalid and mixed policy decisions never save a denial or dispatch", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = initialize(db); let calls = 0;
   const provider: ModelProvider = { name: "fixture", async complete() { calls++; return response; } };
   const denied = denial();
   for (const value of [
@@ -108,8 +109,9 @@ test("invalid and mixed policy decisions never save a denial or dispatch", async
 });
 
 for (const table of ["model_calls", "model_call_budgets"]) for (const failure of ["ABORT", "IGNORE"])
-  test(`a denial ${table} ${failure.toLowerCase()} saves no partial record and permits no dispatch`, async t => {
-    const { db, spend } = fixture(t).open(); let calls = 0;
+  test(`a denial ${table} ${failure.toLowerCase()} saves no partial record and permits no dispatch`, async () => {
+    using db = new DatabaseSync(":memory:");
+    const spend = initialize(db); let calls = 0;
     let injected = 0;
     db.function("inject_denial_failure", () => { injected++; return 1; });
     db.exec(`CREATE TRIGGER fail_denial BEFORE INSERT ON ${table}
@@ -127,15 +129,17 @@ for (const table of ["model_calls", "model_call_budgets"]) for (const failure of
     assert.equal(calls, 0); assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
   });
 
-test("a policy exception is an admission failure without a fabricated denial", async t => {
-  const { db, spend } = fixture(t).open(); let calls = 0;
+test("a policy exception is an admission failure without a fabricated denial", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = initialize(db); let calls = 0;
   await assert.rejects(runtime(spend, { name: "fixture", async complete() { calls++; return response; } },
     { quote: () => { throw new Error("rate card unavailable"); }, charge: () => 0 }).turn(input), { code: "model_call_admission_failed" });
   assert.equal(calls, 0); assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
 });
 
-test("corrupt denial decisions, outcomes and memberships fail inspection without being repaired", async t => {
-  const { db, spend } = fixture(t).open(), call = context("denied-call");
+test("corrupt denial decisions, outcomes and memberships fail inspection without being repaired", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = initialize(db), call = context("denied-call");
   assert.equal(await spend.hooks(policy()).admit!(call), false);
   const before = spend.inspect(call.callId);
   const tamper = [

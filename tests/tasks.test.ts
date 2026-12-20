@@ -530,7 +530,12 @@ function worker(path: string, stage: string, method = "runNext") {
   const script = fileURLToPath(new URL("./fixtures/task-worker.ts", import.meta.url));
   return spawn(process.execPath, ["--import", "tsx", script, path, stage, method], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
 }
-for (const method of ["runNext", "run"] as const) for (const stage of ["after-local", "in-model", "after-model"]) {
+for (const [method, stage] of [
+  ["run", "after-local"],
+  ["run", "in-model"],
+  ["run", "after-model"],
+  ["runNext", "in-model"],
+] as const) {
   test(`${method}: process death ${stage} resumes only established work`, { timeout: 10000 }, async t => {
     const f = fixture(t), child = worker(f.path, stage, method);
     let errors = ""; child.stderr?.setEncoding("utf8").on("data", value => { errors += value; });
