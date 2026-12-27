@@ -79,6 +79,25 @@ test("a corrupt progress record during admission prevents dispatch and preserves
   assert.equal(app.spend.inspectBudget("budget").reservedAmount, 10);
 });
 
+test("a changed turn after settlement cannot receive the original result or a stale failure", async t => {
+  const f = fixture(t), app = f.open(), writer = f.open();
+  const model = new SmallHourRuntime({
+    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
+    provider: { name: "fixture", async complete() { return response; } },
+    modelCalls: app.spend.hooks({ quote: () => ({ scope: "budget", limit: 10, amount: 10, pricing: {} }), charge: () => 3 }),
+    usage: { record() {
+      writer.db.exec("UPDATE small_hour_model_steps SET turn_json = json_set(turn_json, '$.turn.input', 'Different item.')");
+    } },
+  });
+  await assert.rejects(app.steps.run(request, model, input, { recovery }), { code: "step_changed" });
+  const saved = writer.steps.inspect(request)!;
+  assert.equal(saved.status, "started");
+  const call = saved.report.modelCalls[0]!;
+  assert.equal(call.accounting, "recorded");
+  assert.equal(writer.spend.inspect(call.callId)?.status, "accepted");
+  assert.equal(writer.spend.inspectBudget("budget").totalAmount, 3);
+});
+
 for (const failure of ["transport", "missing-usage", "settlement-write"] as const) {
   test(`recovery after ${failure} retains the old charge and spends only remaining allowance`, async t => {
     const f = fixture(t), app = f.open(); let calls = 0;
