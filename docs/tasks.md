@@ -6,7 +6,7 @@ Your app defines and submits tasks and decides when to call the runner. **Small 
 
 ## Define and submit
 
-Construct it with a synchronous SQLite connection, workflows, and `{ leaseMs, now?, workerId? }`. `initialize()` prepares their stores; initialize spending separately.
+Construct it with a synchronous SQLite 3.35+ connection with `RETURNING` support, workflows, and `{ leaseMs, now?, workerId? }`. `initialize()` prepares their stores; initialize spending separately.
 
 A workflow has `kind`, `version`, ordered unique step IDs, and synchronous `authorize(context)`.
 

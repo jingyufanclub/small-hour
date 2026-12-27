@@ -53,18 +53,47 @@ function decision(state: TaskState) {
 }
 
 test("a model and a local commit check the live claim without repeatedly fetching the task contract", async t => {
-  const f = fixture(t), { runner } = f.open();
-  runner.enqueue(task, timing);
-  const reads = t.mock.method(StatementSync.prototype, "get");
+  const f = fixture(t), { runner, db } = f.open();
+  const sql: string[] = [];
+  for (const method of ["get", "run"] as const) {
+    const original = StatementSync.prototype[method];
+    t.mock.method(StatementSync.prototype, method, function (this: StatementSync, ...args: unknown[]) {
+      sql.push(this.sourceSQL.trim().replace(/\s+/g, " "));
+      return Reflect.apply(original, this, args);
+    });
+  }
+  const exec = db.exec.bind(db);
+  t.mock.method(db, "exec", (statement: string) => { sql.push(statement); exec(statement); });
+  const queued = runner.enqueue(task, timing);
+  assert.equal(queued.status, "queued");
   const result = await runner.run(task);
   assert.equal(result?.status, "completed");
   assert.equal(f.requests.length, 1);
   assert.deepEqual(result.steps.map(step => step.status), ["completed", "completed"]);
-  const taskReads = reads.mock.calls.map(call => (call.this as StatementSync).columns()
-    .filter(column => column.table === "small_hour_tasks")).filter(columns => columns.length);
-  const fullReads = taskReads.filter(columns => columns.some(column => column.column?.endsWith("_json")));
-  assert.ok(fullReads.length > 0 && fullReads.length <= 3, `fetched task JSON ${fullReads.length} times`);
-  assert.ok(taskReads.length <= 17, `queried the task ${taskReads.length} times`);
+  assert.equal(result.steps[1]?.result, "Saved answer.");
+  const reads = sql.filter(q => /^SELECT/i.test(q));
+  const tasks = reads.filter(q => q.includes("small_hour_tasks"));
+  const models = reads.filter(q => q.includes("small_hour_model_steps"));
+  const writes = sql.filter(q => /^(INSERT|UPDATE|DELETE)/i.test(q));
+  assert.ok(reads.length <= 29, `executed ${reads.length} reads`);
+  assert.ok(tasks.length <= 16, `queried the task ${tasks.length} times`);
+  assert.ok(tasks.filter(q => q.includes("*") || q.includes("_json")).length <= 3);
+  assert.ok(models.length <= 9, `queried the model step ${models.length} times`);
+  assert.ok(writes.length <= 11, `executed ${writes.length} writes`);
+  assert.ok(sql.length <= 66, `executed ${sql.length} statements`);
+  assert.equal(db.prepare("SELECT body FROM effects").get()?.body, "Saved answer.");
+});
+
+test("an ignored completion cannot release a model result to a local step", async t => {
+  const f = fixture(t), { runner, db } = f.open();
+  runner.enqueue(task, timing);
+  db.exec(`CREATE TRIGGER ignore_completion BEFORE UPDATE ON small_hour_model_steps
+    WHEN NEW.status = 'completed' BEGIN SELECT RAISE(IGNORE); END`);
+  const result = await runner.run(task);
+  assert.equal(result?.status, "uncertain");
+  assert.equal(f.requests.length, 1);
+  assert.equal(result.steps[1]?.status, "not_started");
+  assert.equal(db.prepare("SELECT count(*) n FROM effects").get()?.n, 0);
 });
 
 test("accepted input survives another writer before the first model checkpoint", async t => {

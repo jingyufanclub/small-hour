@@ -2,7 +2,7 @@
 
 Use `SqliteModelStepStore` when your app must remember a model operation across restarts. A completed result can be returned again without another model call or repeated tools. An unfinished operation stays unresolved until your app investigates.
 
-Import the store from `small-hour/durable/sqlite`, supply your synchronous SQLite connection, and call `initialize()`.
+Import the store from `small-hour/durable/sqlite`, supply a synchronous SQLite 3.35+ connection with `RETURNING` support, and call `initialize()`.
 
 ## Run and inspect
 
