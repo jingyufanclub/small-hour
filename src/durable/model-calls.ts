@@ -268,6 +268,12 @@ function evidence(row: Record<string, unknown>): ModelCallEvidence {
     attributes: attributes(JSON.parse(String(row.application))) };
 }
 
+const readCall = `SELECT call_id, identity, application, model_input, model_output, failure_code, validation, budget_decision,
+  reserved_amount, status, charged_amount, provider_result, reconciliation, format_version, duration_ms, finished_at,
+  created_at, updated_at, (SELECT json_group_array(CASE WHEN typeof(b.budget_key) = 'text' THEN b.budget_key END)
+    FROM model_call_budgets b WHERE b.call_id = model_calls.call_id) AS budget_keys
+  FROM model_calls WHERE call_id = ?`;
+
 function storedRecord(row: Record<string, unknown>): StoredModelCall {
   try {
     text(row.call_id);
@@ -445,7 +451,10 @@ export class SqliteModelCallStore {
         const call = identity(context);
         const captured = request === undefined ? notRecorded : captureContent(() => request, this.capture);
         return this.transaction(() => {
-          if (this.inspect(call.callId)) throw new ModelSpendError("call_exists", "This call already has a spending decision.");
+          if (this.database.prepare("SELECT 1 FROM model_calls WHERE call_id = ?").get(call.callId)) {
+            this.require(call.callId);
+            throw new ModelSpendError("call_exists", "This call already has a spending decision.");
+          }
           const offered = decision(synchronous(policy.quote(context, request)));
           let details = this.describe ? attributes(synchronous(this.describe(structuredClone(call)))) : {};
           const time = recordTime(this.now);
@@ -530,13 +539,16 @@ export class SqliteModelCallStore {
 
   inspect(callId: string): StoredModelCall | undefined {
     text(callId);
-    const row = this.database.prepare("SELECT * FROM model_calls WHERE call_id = ?").get(callId) as Record<string, unknown> | undefined;
+    const row = this.database.prepare(readCall).get(callId) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
     const saved = storedRecord(row), selected = saved.quote === null ? saved.denial.scopes : scopes(saved.quote).map(value => value.scope);
-    const indexed = this.database.prepare(`SELECT COUNT(*) AS total,
-      COALESCE(SUM(CASE WHEN budget_key IN (${selected.map(() => "?").join(",")}) THEN 1 ELSE 0 END), 0) AS matched
-      FROM model_call_budgets WHERE call_id = ?`).get(...selected, callId) as { total: number; matched: number };
-    if (indexed.total !== selected.length || indexed.matched !== selected.length) {
+    const indexed: unknown[] = JSON.parse(String(row.budget_keys));
+    const keys = new Set(indexed);
+    // A driver can decode malformed text as U+FFFD. Verify ambiguous keys against the original bytes.
+    const matches = (scope: string) => scope.includes("\uFFFD")
+      ? !!this.database.prepare("SELECT 1 FROM model_call_budgets WHERE call_id = ? AND budget_key = ?").get(callId, scope)
+      : keys.has(scope);
+    if (indexed.length !== selected.length || !selected.every(matches)) {
       throw new ModelSpendError("invalid_record", "The spending scope index does not match its decision.");
     }
     return saved;

@@ -17,6 +17,8 @@ Enable content with `{ content: { maxBytes } }` on the store. The default saves 
 
 The runtime supplies complete normalized instructions, selected memory, conversation, tools and schema before dispatch. The provider response and charge commit together. Runtime structured-output and final-output checks are saved automatically. Application checks can call `recordCheck(callId, { name, verdict, issues })`; names identify immutable checks. Identical repeats are safe; changed verdicts need a new check identity. A check requires a recorded response.
 
+Settlement and validation each read the call and its budget memberships together in a new transaction. A failed validation write leaves the settled provider evidence and charge intact.
+
 A saved response is not proof of valid gameplay, permission or delivery. Recovery checkpoints and application records retain their respective accepted results. Obtain call IDs from execution reports or database queries; agent/turn and trace lookups are indexed. Shared trace identity does not group independent work into one transaction.
 
 ## Identity and storage names
