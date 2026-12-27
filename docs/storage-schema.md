@@ -8,7 +8,7 @@ See [why storage is useful](storage.md).
 
 The ERD shows selected columns. Dotted relationships follow IDs in execution reports; budget memberships use a SQL foreign key. A model call is one provider attempt, including denied attempts. A turn can contain several calls. These relationships do not make separate requests one transaction.
 
-SQLite guards protect accepted task identity, input, steps, and original schedule, including concurrency scope. The runner validates the full task when claiming or inspecting it. During execution it checks the active worker, claim token, lease and cancellation. Leave running-task progress to the runner. Direct edits to progress can go undetected until after a step commits.
+SQLite guards protect accepted task identity, input, steps, and original schedule, including concurrency scope. The runner validates the full task when claiming or inspecting it. During execution it checks running status, the claim token, lease and cancellation. Leave running-task progress to the runner. Direct edits to progress can go undetected until after a step commits.
 
 ```mermaid
 erDiagram
