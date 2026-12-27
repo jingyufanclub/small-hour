@@ -6,7 +6,7 @@ See [why storage is useful](storage.md).
 
 `scope` and `id` identify saved work. Local receipts and model steps may exist independently. Task-step identities derive from the task and step; delivery evidence shares its task's identity.
 
-The ERD shows selected columns. Dotted relationships follow IDs in execution reports; budget memberships use a SQL foreign key. A model call is one provider attempt, including denied attempts. A turn can contain several calls. These relationships do not make separate requests one transaction.
+The ERD shows selected columns. Dotted lines show logical links. Each budget membership references its call by foreign key. A model call is one provider attempt, including denied attempts. A turn can contain several calls. These relationships do not make separate requests one transaction.
 
 SQLite guards protect accepted task identity, input, steps, and original schedule, including concurrency scope. The runner validates the full task when claiming or inspecting it. During execution it checks running status, the claim token, lease and cancellation. Leave running-task progress to the runner. Direct edits to progress can go undetected until after a step commits.
 
@@ -19,6 +19,7 @@ erDiagram
     small_hour_tasks ||..o| small_hour_deliveries : "delivery task (logical)"
     small_hour_model_steps |o..o{ model_calls : "report call IDs (logical)"
     model_calls ||--|{ model_call_budgets : indexes
+    model_budget_balances ||..|{ model_call_budgets : "summarizes by key"
     small_hour_tasks {
         TEXT scope PK
         TEXT id PK
@@ -62,6 +63,12 @@ erDiagram
         INTEGER finished_at "completion recorded, otherwise null"
         REAL duration_ms "attempt duration including admission"
     }
+    model_budget_balances {
+        TEXT budget_key PK
+        INTEGER accepted
+        INTEGER reserved
+        INTEGER unknown
+    }
     model_call_budgets {
         TEXT call_id PK,FK
         TEXT budget_key PK
@@ -74,7 +81,7 @@ Enable SQLite foreign-key checks. Memberships index one call's charge under ever
 
 ## Lifecycle timestamps
 
-All six tables have `created_at` and `updated_at`, exposed as `createdAt` and `updatedAt`: integer milliseconds since the Unix epoch. The new call and budget-membership tables require them and provide SQL defaults. Older recovery tables allow `null` when historical time is unknown.
+The six evidence and execution tables have `created_at` and `updated_at`, exposed as `createdAt` and `updatedAt`: integer milliseconds since the Unix epoch. The call and membership tables require them. Derived balances have no lifecycle timestamps. Older recovery tables allow `null` when historical time is unknown.
 
 - `createdAt` records the first insertion. Recovery keeps that time.
 - `updatedAt` records a saved change, including claim renewal or stronger delivery evidence.
@@ -88,4 +95,4 @@ Local receipts and enqueued tasks remain provisional until an enclosing transact
 
 See [upgrades](releases.md#0100) before opening old data. Your app owns retention; no automatic cleanup runs.
 
-`SqliteModelCallStore.initialize()` creates the complete fresh schema. It refuses an existing `small_hour_model_spend` store; no automatic migration or backfill runs. Never discard retained charges or start a second allowance to bypass this refusal.
+[Initialize the call store](releases.md#spending-balances) before use. Each budget key has one derived row. SQLite triggers add a call’s contribution when its membership is inserted, then apply the difference on settlement or reconciliation in the same transaction. Admission reads only selected keys. Keep historical rows with their calls. Use a new key for a new period and keep an ongoing grant’s key stable across resets.

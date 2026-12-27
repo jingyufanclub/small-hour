@@ -43,11 +43,11 @@ flowchart LR
     accDescr: Save an explicit policy denial or check allowances and commit a reservation before calling the provider. Settle known usage afterward or keep an uncertain reservation.
     policy["App policy"] -->|Quote| check
     policy -->|Explicit denial| deny
-    check["Check all allowances together"] -->|Enough remaining| reserve["Save one reservation"]
+    check["Read selected balances by key"] -->|Enough remaining| reserve["Reserve each allowance atomically"]
     check -->|First insufficient scope| explain["App can supply refusal attributes"]
     explain --> deny["Save denial, skip model call"]
     reserve --> providerCall["Call model"]
-    providerCall --> settle["Record charge, or keep uncertain reservation"]
+    providerCall --> settle["Replace holds with actual cost, release or retain unresolved cost"]
 ```
 
 A denial raises `model_call_denied`. Storage failure also prevents dispatch. Earlier charges remain and reservations never expire automatically. Every provider retry needs its own reservation. When pricing is unavailable, return an [explicit policy denial](spending-records.md#budget-state) to save the reason without fabricating a quote.
@@ -63,7 +63,7 @@ Recoverable tasks can opt into [admission pauses](admission-pauses.md) so budget
 
 The runtime supplies the complete normalized request as the second argument: instructions, selected context, accumulated tool results, schemas, images and output/reasoning allowance. Manual hook callers may supply their provider-native request and completion; record the format in call attributes. The store captures either format without translating it. An underestimate can exceed the allowance; the full charge is retained and constrains later calls.
 
-Callbacks must cause no effects or transactions. Schema initialization can join your app's setup transaction; commit setup before execution. Admission, settlement, and reconciliation require independent transactions. Authenticate scope selection and keep scopes stable across retries.
+Run [storage setup](releases.md#spending-balances) before using an existing database. Callbacks must cause no effects or transactions. Schema initialization can join your app's setup transaction; commit setup before execution. Admission, settlement, and reconciliation require independent transactions. Authenticate scope selection and keep scopes stable across retries.
 
 ## Inspect or resolve uncertain cost
 
