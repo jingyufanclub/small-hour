@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { types } from "node:util";
+import { toUSVString, types } from "node:util";
 import { checkAbort } from "../deadline.js";
 import { readInputContent } from "../input.js";
 import { readTraceInput } from "../tracing.js";
@@ -260,6 +260,12 @@ export class SqliteModelStepStore {
       const attemptId = randomUUID(), turnId = selected.turnId ?? attemptId;
       const report: TurnReport = { agentId: selected.agentId, turnId, hops: 0, toolCalls: [], modelCalls: [], usage: [] };
       readReport(report);
+      if (toUSVString(checked.kind) !== checked.kind || toUSVString(checked.version) !== checked.version) {
+        throw new ModelStepError("contract_conflict", "The step kind and version must round-trip through SQLite text.");
+      }
+      if (recovery && (!report.agentId.trim() || !turnId.trim() || selected.turnId === null)) {
+        throw new ModelStepError("invalid_checkpoint", "Recovery requires a nonempty agent ID and turn ID.");
+      }
       const storedTurn = recovery ? canonicalJson({ turn: JSON.parse(contract), recovery, turnId }) : contract;
       const storedReport = recovery ? canonicalJson({ report, attempts: [] }) : canonicalJson(report);
       const createdAt = recordTime(this.now);

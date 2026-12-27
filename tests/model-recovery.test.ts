@@ -101,6 +101,9 @@ test("recovery requires initial opt-in, explicit tool exclusion, unchanged input
   for (const invalid of [{ ...recovery, sideEffectFree: false }, { ...recovery, maxAttempts: 0 }, { ...recovery, maxModelCalls: Infinity }]) {
     await assert.rejects(store.run(request, model, input, { recovery: invalid as ModelRecoveryContract }), { code: "invalid_request" });
   }
+  for (const changed of [{ ...input, turnId: " " }, { ...input, agentId: " " }]) {
+    await assert.rejects(store.run(request, model, changed, { recovery }), { code: "invalid_checkpoint" });
+  }
   assert.equal(store.inspect(request), undefined); assert.equal(calls, 0);
   await assert.rejects(store.run(request, model, input, { recovery }), { code: "incomplete_stop" });
   await assert.rejects(store.recover(request, model, { ...input, input: "Select another ID." }, decision(store)), { code: "contract_conflict" });

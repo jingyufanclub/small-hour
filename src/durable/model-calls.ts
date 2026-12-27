@@ -278,8 +278,8 @@ function readChecks(row: Record<string, unknown>): Record<string, ModelCallCheck
   }
 }
 
-const budgetKeys = `(SELECT json_group_array(CASE WHEN typeof(b.budget_key) = 'text' THEN b.budget_key END)
-    FROM model_call_budgets b WHERE b.call_id = model_calls.call_id)`;
+const budgetKeys = `(SELECT json_group_array(CASE WHEN typeof(budget_key) = 'text' THEN budget_key END)
+    FROM (SELECT budget_key FROM model_call_budgets WHERE call_id = model_calls.call_id ORDER BY budget_key))`;
 const accountingFields = `call_id, identity, budget_decision, reserved_amount, status, charged_amount, provider_result,
   reconciliation, format_version, created_at, updated_at, ${budgetKeys} AS budget_keys`;
 
