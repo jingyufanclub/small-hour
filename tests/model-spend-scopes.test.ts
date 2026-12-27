@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EmptyMemorySource, SmallHourRuntime, StaticPersonaSource, type ModelCallContext, type ModelProvider } from "../src/index.js";
@@ -36,8 +36,9 @@ function context(callId: string): ModelCallContext {
   return { ...input, callId, turnId: "turn", provider: "fixture", attempt: 1, hop: 0, maxTokens: 10, signal: new AbortController().signal };
 }
 
-test("a provider sees one committed reservation in every applicable budget and one final charge", async t => {
+test("quoted budgets share one reservation and charge even with an application scope column", async t => {
   const app = fixture(t), first = app.open(), observer = app.open(); let calls = 0;
+  first.db.exec("ALTER TABLE model_calls ADD COLUMN scope TEXT NOT NULL DEFAULT 'app-metadata'");
   const result = await runtime(first.spend, { name: "fixture", async complete() {
     calls++;
     for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).reservedAmount, 10);
@@ -48,6 +49,7 @@ test("a provider sees one committed reservation in every applicable budget and o
   assert.ok(result.modelCalls[0]);
   assert.deepEqual(observer.spend.inspect(result.modelCalls[0].callId)?.quote, policy().quote(context("unused")));
   for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).acceptedAmount, 3);
+  assert.equal(observer.spend.inspectBudget("app-metadata").totalAmount, 0);
   assert.equal(observer.db.prepare("SELECT sum(charged_amount) n FROM model_calls").get()?.n, 3);
 });
 
@@ -61,6 +63,55 @@ for (const exhausted of limits) test(`exhausting ${exhausted.scope} denies the c
   assert.ok(first.modelCalls[0]);
   const denied = String(db.prepare("SELECT call_id FROM model_calls WHERE call_id <> ?").get(first.modelCalls[0].callId)?.call_id);
   assert.equal(spend.inspect(denied)?.status, "denied");
+});
+
+test("a two-scope admission reads the identity and allowances once and writes the call and memberships once", t => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const reads = t.mock.method(StatementSync.prototype, "get");
+  const writes = t.mock.method(StatementSync.prototype, "run");
+  assert.equal(spend.hooks(policy()).admit(context("held")), true);
+  assert.equal(reads.mock.callCount(), 2);
+  assert.equal(writes.mock.callCount(), 2);
+  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).reservedAmount, 10);
+});
+
+test("only a quoted refusal records the first insufficient allowance in quote order", () => {
+  using db = new DatabaseSync(":memory:");
+  let explanations = 0;
+  const spend = new SqliteModelCallStore(db, {
+    attributes: ({ callId }) => ({ source: callId, reason: null }),
+    limitAttributes: ({ scope, limit, totalAmount, amount }) => {
+      assert.ok(db.isTransaction);
+      explanations++;
+      return { reason: scope, limit, totalAmount, amount };
+    },
+  });
+  spend.initialize();
+  assert.equal(spend.hooks(policy([{ scope: "app:month", limit: 10 }], 7)).admit(context("held")), true);
+  assert.equal(spend.hooks({ ...policy(), quote: () => ({
+    denied: true, scopes: ["app:month"], reason: "paused", evidence: "policy-v1",
+  }) }).admit(context("paused")), false);
+  assert.equal(explanations, 0);
+
+  const hooks = spend.hooks(policy([{ scope: "app:month", limit: 10 }, { scope: "account:a:month", limit: 1 }], 4));
+  assert.equal(hooks.admit(context("over")), false);
+  assert.equal(explanations, 1);
+  assert.deepEqual(spend.inspect("over")?.attributes,
+    { source: "over", reason: "app:month", limit: 10, totalAmount: 7, amount: 4 });
+  assert.equal(spend.inspectBudget("app:month").totalAmount, 7);
+  assert.equal(spend.inspectBudget("account:a:month").totalAmount, 0);
+});
+
+test("an earlier exhausted scope cannot disguise a later corrupt balance as a policy refusal", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db, { limitAttributes: () => assert.fail("No valid refusal") });
+  spend.initialize();
+  assert.equal(spend.hooks(policy([{ scope: "account:a:month", limit: 10 }])).admit(context("held")), true);
+  db.exec("PRAGMA ignore_check_constraints = ON; UPDATE model_calls SET reserved_amount = -1");
+  assert.throws(() => spend.hooks(policy(limits, 11)).admit(context("invalid")), { code: "invalid_record" });
+  assert.equal(spend.inspect("invalid"), undefined);
 });
 
 for (const failure of ["ABORT", "IGNORE"]) test(`a ${failure.toLowerCase()} on the second membership rolls back the whole admission`, async t => {

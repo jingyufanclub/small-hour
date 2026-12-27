@@ -55,6 +55,7 @@ export type ModelCallAttributes = Record<string, string | number | boolean | nul
 export interface ModelCallStoreOptions extends DurableClockOptions {
   content?: { maxBytes: number };
   attributes?(identity: Readonly<CallIdentity>): ModelCallAttributes;
+  limitAttributes?(exceeded: Readonly<ModelSpendScope & { totalAmount: number; amount: number }>): ModelCallAttributes;
 }
 type QuotedStoredModelCall = RecordTimestamps & ModelCallEvidence & {
   context: CallIdentity;
@@ -149,6 +150,10 @@ function scopes(value: ModelSpendQuote): readonly ModelSpendScope[] {
   return [{ scope: value.scope, limit: value.limit }];
 }
 
+function requestedScopes(selected: readonly string[]): string {
+  return `WITH requested(position, scope) AS (VALUES ${selected.map((_, i) => `(${i}, ?)`).join(",")})`;
+}
+
 function decision(value: ModelSpendDecision): ModelSpendDecision {
   if (!("denied" in value)) return quote(value);
   if (value.denied !== true || ["amount", "pricing", "scope", "limit"].some(key => key in value)) {
@@ -198,8 +203,8 @@ function resolution(value: ModelSpendResolution): ModelSpendResolution {
   throw new TypeError("Reconciliation needs a confirmed charge or confirmed rejection.");
 }
 
-function changed(result: { changes: number | bigint }): void {
-  if (Number(result.changes) !== 1) throw new ModelSpendError("invalid_record", "The spending write did not persist exactly one call.");
+function changed(result: { changes: number | bigint }, expected = 1): void {
+  if (Number(result.changes) !== expected) throw new ModelSpendError("invalid_record", "The spending write affected an unexpected number of rows.");
 }
 
 const validAmounts = `typeof(reserved_amount) = 'integer' AND reserved_amount BETWEEN 0 AND 9007199254740991
@@ -296,9 +301,11 @@ export class SqliteModelCallStore {
   private readonly now: () => number;
   private readonly capture?: { maxBytes: number };
   private readonly describe?: ModelCallStoreOptions["attributes"];
+  private readonly limitAttributes?: ModelCallStoreOptions["limitAttributes"];
   constructor(private readonly database: SqliteDatabase, options: ModelCallStoreOptions = {}) {
     this.now = options.now ?? Date.now;
     this.describe = options.attributes;
+    this.limitAttributes = options.limitAttributes;
     if (options.content) {
       amount(options.content.maxBytes);
       if (!options.content.maxBytes) throw new TypeError("Content capture requires a positive byte limit.");
@@ -372,21 +379,37 @@ export class SqliteModelCallStore {
         return this.transaction(() => {
           if (this.inspect(call.callId)) throw new ModelSpendError("call_exists", "This call already has a spending decision.");
           const offered = decision(synchronous(policy.quote(context, request)));
-          const details = this.describe ? attributes(synchronous(this.describe(structuredClone(call)))) : {};
+          let details = this.describe ? attributes(synchronous(this.describe(structuredClone(call)))) : {};
+          const time = recordTime(this.now);
+          let selected: readonly string[];
           let admitted = !offered.denied;
-          if (!offered.denied) {
-            for (const { scope, limit } of scopes(offered)) {
-              const total = this.inspectBudget(scope).totalAmount;
-              if (total > limit || offered.amount > limit - total) admitted = false;
+          if (offered.denied) {
+            selected = offered.scopes;
+          } else {
+            const allowances = scopes(offered);
+            selected = allowances.map(value => value.scope);
+            const budgets = this.readBudgets(selected);
+            for (const [i, { scope, limit }] of allowances.entries()) {
+              const { totalAmount } = budgets[i]!;
+              if (offered.amount <= limit - totalAmount) continue;
+              admitted = false;
+              if (this.limitAttributes) {
+                const extra = this.limitAttributes({ scope, limit, totalAmount, amount: offered.amount });
+                details = { ...details, ...attributes(synchronous(extra)) };
+              }
+              break;
             }
           }
-          const time = recordTime(this.now);
           changed(this.database.prepare(`INSERT INTO model_calls
             (call_id, identity, budget_decision, reserved_amount, status, charged_amount, format_version, created_at, updated_at, model_input, application)
             VALUES (?, ?, ?, ?, ?, ?, 4, ?, ?, ?, ?)`)
             .run(call.callId, canonicalJson(call), canonicalJson(offered), offered.denied ? 0 : offered.amount,
               admitted ? "reserved" : "denied", admitted ? null : 0, time, time, canonicalJson(captured), canonicalJson(details)));
-          this.insertScopes(call.callId, offered.denied ? offered.scopes : scopes(offered).map(value => value.scope), time);
+          changed(this.database.prepare(`INSERT INTO model_call_budgets (call_id, budget_key, created_at, updated_at)
+            ${requestedScopes(selected)}
+            SELECT model_calls.call_id, requested.scope, model_calls.created_at, model_calls.updated_at
+            FROM model_calls CROSS JOIN requested WHERE model_calls.call_id = ?`)
+            .run(...selected, call.callId), selected.length);
           return admitted;
         });
       },
@@ -453,18 +476,29 @@ export class SqliteModelCallStore {
 
   inspectBudget(scope: string): ModelSpendBudget {
     text(scope);
-    const row = this.database.prepare(`SELECT
-      COALESCE(SUM(CASE WHEN status = 'accepted' THEN charged_amount ELSE 0 END), 0) AS accepted,
-      COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_amount ELSE 0 END), 0) AS reserved,
-      COALESCE(SUM(CASE WHEN status = 'unknown' THEN reserved_amount ELSE 0 END), 0) AS unknown,
-      COALESCE(SUM(CASE WHEN format_version = 4 AND (${validAmounts}) THEN 0 ELSE 1 END), 0) AS invalid
+    return this.readBudgets([scope])[0]!;
+  }
+
+  private readBudgets(selected: readonly string[]): ModelSpendBudget[] {
+    const result = this.database.prepare(`${requestedScopes(selected)}
+    SELECT json_group_object(requested.position, (
+      SELECT json_object(
+        'accepted', COALESCE(SUM(CASE WHEN status = 'accepted' THEN charged_amount ELSE 0 END), 0),
+        'reserved', COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_amount ELSE 0 END), 0),
+        'unknown', COALESCE(SUM(CASE WHEN status = 'unknown' THEN reserved_amount ELSE 0 END), 0),
+        'invalid', COALESCE(SUM(CASE WHEN format_version = 4 AND (${validAmounts}) THEN 0 ELSE 1 END), 0))
       FROM model_call_budgets AS membership LEFT JOIN model_calls AS spending
-        ON spending.call_id = membership.call_id WHERE membership.budget_key = ?`).get(scope) as Record<string, unknown>;
+        ON spending.call_id = membership.call_id WHERE membership.budget_key = requested.scope
+    )) AS totals FROM requested`).get(...selected) as { totals: string };
     try {
-      if (row.invalid !== 0) throw new TypeError("Unsupported spending totals.");
-      amount(row.accepted); amount(row.reserved); amount(row.unknown);
-      const totalAmount = row.accepted + row.reserved + row.unknown; amount(totalAmount);
-      return { acceptedAmount: row.accepted, reservedAmount: row.reserved, unknownAmount: row.unknown, totalAmount };
+      const totals = JSON.parse(result.totals) as Record<string, Record<string, unknown>>;
+      return selected.map((_, index) => {
+        const row = totals[index];
+        if (!row || row.invalid !== 0) throw new TypeError("Unsupported spending totals.");
+        amount(row.accepted); amount(row.reserved); amount(row.unknown);
+        const totalAmount = row.accepted + row.reserved + row.unknown; amount(totalAmount);
+        return { acceptedAmount: row.accepted, reservedAmount: row.reserved, unknownAmount: row.unknown, totalAmount };
+      });
     } catch (cause) {
       throw new ModelSpendError("invalid_record", "The stored budget failed validation.", { cause });
     }
@@ -486,13 +520,6 @@ export class SqliteModelCallStore {
     const saved = this.inspect(callId);
     if (!saved) throw new ModelSpendError("call_missing", "This model call has no spending reservation.");
     return saved;
-  }
-
-  private insertScopes(callId: string, selected: readonly string[], time: number): void {
-    for (const scope of selected) {
-      changed(this.database.prepare("INSERT INTO model_call_budgets (call_id, budget_key, created_at, updated_at) VALUES (?, ?, ?, ?)")
-        .run(callId, scope, time, time));
-    }
   }
 
   private transaction<T>(operation: () => T): T {
