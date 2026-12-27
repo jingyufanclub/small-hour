@@ -259,10 +259,10 @@ export class SqliteModelStepStore {
       const createdAt = recordTime(this.now);
       const inserted = this.database.prepare(`INSERT INTO small_hour_model_steps
         (scope, id, kind, version, input_json, turn_json, attempt_id, status, report_json, format_version, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?)`)
-        .run(checked.scope, checked.id, checked.kind, checked.version, checked.inputJson, storedTurn, attemptId, storedReport, recovery ? 4 : 3, createdAt, createdAt);
-      if (Number(inserted.changes) !== 1) throw new ModelStepError("step_changed", "The started model step was not recorded.");
-      return { state: this.load(checked, this.row(checked)).state, replayed: false };
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?) RETURNING *`)
+        .get(checked.scope, checked.id, checked.kind, checked.version, checked.inputJson, storedTurn, attemptId, storedReport, recovery ? 4 : 3, createdAt, createdAt);
+      if (!inserted) throw new ModelStepError("step_changed", "The started model step was not recorded.");
+      return { state: this.load(checked, inserted).state, replayed: false };
     });
     if (started.replayed) return this.replay(started.state, selected);
     return this.execute(checked, runtime, selected, started.state, assertActive);
@@ -325,8 +325,7 @@ export class SqliteModelStepStore {
         : await runtime.turn(invoke as TurnInput, observer);
       lastReport = result;
       const json = resultJson(result), validated = validateResult(json, selected, "invalid_result");
-      this.update(checked, state.attemptId, "completed", result, json, null, assertActive);
-      const completed = this.load(checked, this.row(checked)).state;
+      const completed = this.update(checked, state.attemptId, "completed", result, json, null, assertActive);
       return { attemptId: state.attemptId, replayed: false, result: validated, createdAt: completed.createdAt, updatedAt: completed.updatedAt };
     } catch (cause) {
       const failure = cause instanceof RuntimeError && cause.cause instanceof ModelStepError ? cause.cause : cause;
@@ -358,10 +357,11 @@ export class SqliteModelStepStore {
   }
 
   private update(request: CheckedRequest, attemptId: string, status: ModelStepState["status"], report: TurnReport,
-    result: string | null = null, errorCode: string | null = null, assertActive?: () => void): void {
+    result: string | null = null, errorCode: string | null = null, assertActive?: () => void) {
     const incoming = readReport(JSON.parse(canonicalJson(reportValue(report))));
     const outcome = this.transaction(() => {
-      const saved = this.load(request, this.row(request)), { state } = saved;
+      const row = this.row(request) as Record<string, unknown>;
+      const saved = this.load(request, row), { state } = saved;
       if (saved.format === 2) recoveryReport(incoming, state.report.agentId, state.report.turnId);
       if (state.attemptId !== attemptId) {
         const archived = saved.archived.find(attempt => attempt.attemptId === attemptId);
@@ -379,17 +379,23 @@ export class SqliteModelStepStore {
       if (incoming.agentId !== state.report.agentId || incoming.turnId !== state.report.turnId) throw new TypeError("Attempt identity changed");
       const encoded = canonicalJson(saved.format === 2 ? { report: incoming, attempts: saved.archived } : incoming);
       assertActive?.();
+      const updatedAt = recordTime(this.now, state.updatedAt);
       const changed = this.database.prepare(`UPDATE small_hour_model_steps
         SET updated_at = CASE WHEN status <> ? OR report_json <> ? OR result_json IS NOT ? OR error_code IS NOT ? THEN ? ELSE updated_at END,
           status = ?, report_json = ?, result_json = ?, error_code = ?
         WHERE scope = ? AND id = ? AND attempt_id = ? AND status = 'started'`)
-        .run(status, encoded, result, errorCode, recordTime(this.now, state.updatedAt), status, encoded, result, errorCode, request.scope, request.id, attemptId);
+        .run(status, encoded, result, errorCode, updatedAt, status, encoded, result, errorCode, request.scope, request.id, attemptId);
       if (Number(changed.changes) !== 1) throw new ModelStepError("step_changed", "The model step is no longer the active attempt.");
-      return status === "started" && state.recovery
-        && callCount([...saved.archived, { report: incoming }], state.recovery) > state.recovery.maxModelCalls ? "limit" : "saved";
+      if (status === "started" && state.recovery
+        && callCount([...saved.archived, { report: incoming }], state.recovery) > state.recovery.maxModelCalls) return "limit";
+      if (status === "completed") {
+        return this.load(request, { ...row, status, report_json: encoded, result_json: result, error_code: errorCode, updated_at: updatedAt }).state;
+      }
+      return state;
     });
     if (outcome === "changed") throw new ModelStepError("step_changed", "The model step is no longer the active attempt.");
     if (outcome === "limit") throw new ModelStepError("recovery_limit", "The model step has exhausted its cumulative call allowance.");
+    return outcome;
   }
 
   private row(request: CheckedRequest): unknown {

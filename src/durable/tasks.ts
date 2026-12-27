@@ -221,22 +221,23 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     catch (cause) { throw new TaskError("invalid_request", "Tasks require a scoped versioned identity, JSON input and a bounded schedule.", { cause }); }
     const workflow = this.definition(selected);
     const expectedPlan = canonicalJson(plan(workflow.steps)), expectedSchedule = canonicalJson(selectedSchedule);
-    this.savepoint(() => {
+    return this.savepoint(() => {
       const existing = this.read(selected);
       if (existing) {
         if (canonicalJson(identity(existing)) !== canonicalJson(selected) || canonicalJson(existing.plan) !== expectedPlan || existing.scheduleJson !== expectedSchedule) {
           throw new TaskError("contract_conflict", "This task identity is already bound to a different contract.");
         }
-        return;
+        return this.snapshot(existing);
       }
       const time = recordTime(this.now);
-      this.changed(this.database.prepare(`INSERT INTO small_hour_tasks
+      const inserted = this.database.prepare(`INSERT INTO small_hour_tasks
         (scope, id, kind, version, input_json, plan_json, schedule_json, concurrency_scope, due_at, attempts, status, format_version, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 2, ?, ?)`)
-        .run(selected.scope, selected.id, selected.kind, selected.version, canonicalJson(selected.input), expectedPlan, expectedSchedule,
-          selectedSchedule.concurrencyScope, selectedSchedule.dueAt, time, time));
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'queued', 2, ?, ?) RETURNING *`)
+        .get(selected.scope, selected.id, selected.kind, selected.version, canonicalJson(selected.input), expectedPlan, expectedSchedule,
+          selectedSchedule.concurrencyScope, selectedSchedule.dueAt, time, time);
+      if (!inserted) throw new TaskError("claim_lost", "The task transition did not commit one row.");
+      return this.snapshot(this.decode(inserted));
     });
-    return this.inspect(selected)!;
   }
 
   inspect(key: Key): TaskState | undefined {
@@ -550,7 +551,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     return this.transaction(() => {
       const now = this.time();
       const supported = this.workflows.map(() => "(t.kind = ? AND t.version = ?)").join(" OR ");
-      const candidate = this.database.prepare(`SELECT t.scope, t.id FROM small_hour_tasks t
+      const candidate = this.database.prepare(`SELECT t.* FROM small_hour_tasks t
         WHERE (${supported}) ${key ? "AND t.scope = ? AND t.id = ?" : ""}
         AND ${selection.recovery ? (recovery ? "t.status IN ('uncertain', 'paused')" : "t.status = 'uncertain'")
           : "((t.status IN ('queued', 'deferred') AND t.due_at <= ?) OR (t.status = 'running' AND t.lease_until <= ?))"}
@@ -558,14 +559,14 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           AND (other.scope != t.scope OR other.id != t.id) AND other.status IN ('running', 'uncertain'))
         ORDER BY t.due_at, t.scope, t.id LIMIT 1`)
         .get(...this.workflows.flatMap(workflow => [workflow.kind, workflow.version]),
-          ...(key ? [key.scope, key.id] : []), ...(selection.recovery ? [] : [now, now])) as Key | undefined;
+          ...(key ? [key.scope, key.id] : []), ...(selection.recovery ? [] : [now, now]));
       if (!candidate) {
         if (key && recovery && !["uncertain", "paused"].includes(this.required(key).status)) {
           throw new TaskError("task_changed", "The task is no longer available for model recovery.");
         }
         return undefined;
       }
-      const task = this.required(candidate);
+      const task = this.decode(candidate);
       const snapshot = this.snapshot(task);
       const workflow = this.definition(task);
       if (canonicalJson(plan(workflow.steps)) !== canonicalJson(task.plan)) throw new TaskError("contract_conflict", "The stored task requires its original step manifest.");
@@ -577,6 +578,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (!step.model.recovery) throw new TaskError("invalid_request", "This model step did not opt in to recovery.");
         if (step.model.checkpoint !== recovery.checkpoint) throw new TaskError("task_changed", "Model recovery requires the current inspected checkpoint.");
       }
+      const unresolvedModel = snapshot.steps.some(step => step.kind === "model" && step.status === "unresolved");
       if (task.attempts - task.admissionPauses >= task.maxAttempts) {
         const delivery = snapshot.steps[0]?.delivery;
         const delivered = delivery && acceptedDelivery(delivery);
@@ -587,12 +589,14 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
             .run(status, reason, recordTime(this.now, task.updatedAt), task.scope, task.id));
         }
-      } else {
-        const expires = now + this.leaseMs; integer(expires);
-        this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = 'running', token = ?, worker_id = ?, lease_until = ?, attempts = attempts + 1, reason = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
-          .run(randomUUID(), this.workerId, expires, recordTime(this.now, task.updatedAt), task.scope, task.id));
+        return { task: this.required(task), unresolvedModel };
       }
-      return { task: this.required(task), unresolvedModel: snapshot.steps.some(step => step.kind === "model" && step.status === "unresolved") };
+      const leaseUntil = now + this.leaseMs; integer(leaseUntil);
+      const token = randomUUID(), updatedAt = recordTime(this.now, task.updatedAt);
+      this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = 'running', token = ?, worker_id = ?, lease_until = ?, attempts = attempts + 1, reason = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
+        .run(token, this.workerId, leaseUntil, updatedAt, task.scope, task.id));
+      return { task: { ...task, status: "running" as const, token, workerId: this.workerId, leaseUntil,
+        attempts: task.attempts + 1, reason: null, updatedAt }, unresolvedModel };
     });
   }
 
@@ -655,12 +659,15 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
   }
   private read(key: Key): StoredTask | undefined {
     nonempty(key.scope); nonempty(key.id);
-    const row = this.database.prepare("SELECT * FROM small_hour_tasks WHERE scope = ? AND id = ?").get(key.scope, key.id) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
+    const row = this.database.prepare("SELECT * FROM small_hour_tasks WHERE scope = ? AND id = ?").get(key.scope, key.id);
+    return row === undefined ? undefined : this.decode(row);
+  }
+  private decode(value: unknown): StoredTask {
+    const row = value as Record<string, unknown>;
     try {
       const claim = claimState(row);
       for (const field of ["input_json", "plan_json", "schedule_json"]) nonempty(row[field]);
-      const request = identity({ scope: key.scope, id: key.id, kind: row.kind as string, version: row.version as string, input: JSON.parse(row.input_json as string) });
+      const request = identity({ scope: row.scope as string, id: row.id as string, kind: row.kind as string, version: row.version as string, input: JSON.parse(row.input_json as string) });
       const timing = schedule(JSON.parse(row.schedule_json as string));
       const steps = plan(JSON.parse(row.plan_json as string));
       if (canonicalJson(steps) !== row.plan_json || canonicalJson(timing) !== row.schedule_json || canonicalJson(request.input) !== row.input_json
