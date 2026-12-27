@@ -7,7 +7,7 @@
 `inspect(callId)` returns:
 
 - `context`: agent, turn, call and trace IDs, provider/model, attempt, hop and token configuration.
-- `attributes`: immutable app-supplied source IDs, workflow/prompt versions or other scalar metadata. Supply a pure synchronous `attributes(identity)` callback in store options. Applications enforce source relationships and access.
+- `attributes`: immutable app-supplied source IDs, workflow/prompt versions or other scalar metadata. The store calls `attributes(identity)` before checking allowances. On a [budget refusal](model-spending.md#how-the-budget-works), `limitAttributes` can add fields or override matching keys. Both callbacks are optional and must be pure and synchronous. Invalid attributes or a thrown error abort admission without saving a call. Applications enforce source relationships and access.
 - `request` and `response`: normalized model data, each with an explicit capture status. An unreturned response is `null`.
 - `failure`: a safe error code when recorded; arbitrary exception text is excluded.
 - `checks`: named accepted, rejected or unavailable validation outcomes.

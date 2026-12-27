@@ -43,13 +43,16 @@ flowchart LR
     accDescr: Save an explicit policy denial or check allowances and commit a reservation before calling the provider. Settle known usage afterward or keep an uncertain reservation.
     policy["App policy"] -->|Quote| check
     policy -->|Explicit denial| deny
-    check["Check all allowances"] -->|Enough remaining| reserve["Save one reservation"]
-    check -->|Insufficient| deny["Save denial; no model call"]
+    check["Check all allowances together"] -->|Enough remaining| reserve["Save one reservation"]
+    check -->|First insufficient scope| explain["App can supply refusal attributes"]
+    explain --> deny["Save denial, skip model call"]
     reserve --> providerCall["Call model"]
     providerCall --> settle["Record charge, or keep uncertain reservation"]
 ```
 
-A denial raises `model_call_denied`. Storage failure also prevents dispatch. Earlier charges remain; reservations never expire automatically. Every provider retry needs its own reservation. When pricing is unavailable, return an [explicit policy denial](spending-records.md#deny-before-pricing) to save the reason without fabricating a quote.
+A denial raises `model_call_denied`. Storage failure also prevents dispatch. Earlier charges remain and reservations never expire automatically. Every provider retry needs its own reservation. When pricing is unavailable, return an [explicit policy denial](spending-records.md#budget-state) to save the reason without fabricating a quote.
+
+To explain a budget refusal, supply `limitAttributes({ scope, limit, totalAmount, amount })` in the store options. The store validates every balance in the admission transaction, then calls this function once for the first insufficient scope in quote order. `totalAmount` includes charges and unresolved holds before this attempt. `amount` is the requested reservation. The callback runs only on a quoted refusal. Its [scalar attributes](spending-records.md#saved-evidence) can describe that refusal without another budget read.
 
 Recoverable tasks can opt into [admission pauses](admission-pauses.md) so budget refusals preserve their retry allowance.
 
