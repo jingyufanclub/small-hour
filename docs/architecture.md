@@ -21,13 +21,15 @@ One component should own each retry, effect, and charge. SDK retries are disable
 ```mermaid
 flowchart LR
     Request["App request identity"] --> Step["Optional durable model step"]
-    Step --> Calls["Model calls: input, output, checks, cost"]
+    Step -->|Call ID before admission| Calls["Model calls: input, output, checks, cost"]
     Request --> Calls
     Settings["App provider settings: model, reasoning, sampling"] --> Calls
     Calls -->|Optional spending store| Balances["Reserve and settle selected balances"]
     Calls --> Adapter["Provider adapter: explicit settings to wire fields"]
     Adapter --> Endpoint["Selected model endpoint"]
-    Endpoint --> Result["Accepted result or recoverable progress"]
+    Endpoint --> Result["Response or failure"]
+    Result -->|Single-call step| Saved["Final result or failure"]
+    Result -->|Default| Detailed["Progress checkpoints and final outcome"]
     Calls -. "IDs, timing, safe error codes" .-> Diagnostics["Operational diagnostics"]
 ```
 

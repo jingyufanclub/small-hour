@@ -10,7 +10,13 @@ import { initializeTimestamps, readTimestamps, recordTime, type DurableClockOpti
 import { readReport, readResult, reportValue, resultJson, type SavedTurn } from "./model-step-record.js";
 import type { OperationRequest, SqliteDatabase } from "./sqlite.js";
 
-export interface ModelRecoveryContract { sideEffectFree: true; maxAttempts: number; maxModelCalls: number; admissionDenials?: "pause" }
+export interface ModelRecoveryContract {
+  sideEffectFree: true;
+  maxAttempts: number;
+  maxModelCalls: number;
+  admissionDenials?: "pause";
+  progress?: "single-call";
+}
 export interface ModelStepRecoveryDecision { action: "retry"; checkpoint: string; reason: string; evidence: unknown }
 export type ModelStepAttempt = { attemptId: string; report: TurnReport } & (
   | { status: "started" | "completed"; recovery?: never; errorCode?: never }
@@ -72,13 +78,15 @@ function exact(value: Record<string, unknown>, keys: string[]): void {
 }
 export function readModelRecoveryContract(value: unknown): ModelRecoveryContract {
   const row = object(value);
-  exact(row, ["sideEffectFree", "maxAttempts", "maxModelCalls", "admissionDenials"]);
+  exact(row, ["sideEffectFree", "maxAttempts", "maxModelCalls", "admissionDenials", "progress"]);
   if (row.sideEffectFree !== true || ![row.maxAttempts, row.maxModelCalls].every(limit => Number.isSafeInteger(limit) && Number(limit) > 0)
+    || (row.progress !== undefined && row.progress !== "single-call")
     || (row.admissionDenials !== undefined && row.admissionDenials !== "pause")) {
     throw new TypeError("Recovery requires side-effect-free execution and positive integer limits");
   }
   return { sideEffectFree: true, maxAttempts: row.maxAttempts as number, maxModelCalls: row.maxModelCalls as number,
-    ...(row.admissionDenials === "pause" ? { admissionDenials: "pause" } : {}) };
+    ...(row.admissionDenials === "pause" ? { admissionDenials: "pause" } : {}),
+    ...(row.progress === "single-call" ? { progress: "single-call" } : {}) };
 }
 export function readModelStepRecoveryDecision(value: unknown): ModelStepRecoveryDecision {
   const row = object(value);
@@ -248,15 +256,6 @@ export class SqliteModelStepStore {
     } catch (cause) { throw new ModelStepError("invalid_request", "The recovery contract requires bounded, side-effect-free model work.", { cause }); }
     const checked = checkedRequest(request);
     const started = this.transaction(() => {
-      const row = this.row(checked);
-      if (row !== undefined) {
-        const saved = this.load(checked, row);
-        if (saved.turnJson !== contract || canonicalJson(saved.state.recovery ?? null) !== canonicalJson(recovery ?? null)) {
-          throw new ModelStepError("contract_conflict", "This step identity is already bound to a different turn contract.");
-        }
-        return { state: saved.state };
-      }
-      assertActive();
       const attemptId = randomUUID(), turnId = selected.turnId ?? attemptId;
       const report: TurnReport = { agentId: selected.agentId, turnId, hops: 0, toolCalls: [], modelCalls: [], usage: [] };
       readReport(report);
@@ -271,9 +270,17 @@ export class SqliteModelStepStore {
       const createdAt = recordTime(this.now);
       const inserted = this.database.prepare(`INSERT INTO small_hour_model_steps
         (scope, id, kind, version, input_json, turn_json, attempt_id, status, report_json, format_version, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?)`)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?) ON CONFLICT(scope, id) DO NOTHING`)
         .run(checked.scope, checked.id, checked.kind, checked.version, checked.inputJson, storedTurn, attemptId, storedReport, recovery ? 4 : 3, createdAt, createdAt);
+      if (Number(inserted.changes) === 0) {
+        const saved = this.load(checked, this.row(checked));
+        if (saved.turnJson !== contract || canonicalJson(saved.state.recovery ?? null) !== canonicalJson(recovery ?? null)) {
+          throw new ModelStepError("contract_conflict", "This step identity is already bound to a different turn contract.");
+        }
+        return { state: saved.state };
+      }
       if (Number(inserted.changes) !== 1) throw new ModelStepError("step_changed", "The started model step was not recorded.");
+      assertActive();
       return { state: { attemptId, report, status: "started" as const, createdAt, updatedAt: createdAt, ...(recovery && { recovery }) },
         previous: { turnJson: storedTurn, reportJson: storedReport, updatedAt: createdAt } };
     });
@@ -328,11 +335,22 @@ export class SqliteModelStepStore {
     try {
       assertActive();
       const invoke = { ...selected, turnId: state.report.turnId };
-      const observer = { checkpoint: (report: TurnReport) => {
-        lastReport = structuredClone(report);
-        this.update(checked, state, report, { status: "started" }, previous);
+      const singleCall = state.recovery?.progress === "single-call";
+      const beforeDispatch = () => {
+        const current = this.database.prepare(`SELECT 1 FROM small_hour_model_steps
+          WHERE scope = ? AND id = ? AND attempt_id = ? AND status = 'started'`)
+          .get(checked.scope, checked.id, state.attemptId);
+        if (!current) throw new ModelStepError("step_changed", "The model step is no longer the active attempt.");
         assertActive();
-      } };
+      };
+      const observer = {
+        ...(singleCall && { singleCall: { beforeDispatch } }),
+        checkpoint: (report: TurnReport) => {
+          lastReport = report;
+          this.update(checked, state, report, { status: "started" }, previous);
+          assertActive();
+        },
+      };
       const result = invoke.structuredOutput
         ? await runtime.turn(invoke as StructuredTurnInput<unknown>, observer)
         : await runtime.turn(invoke as TurnInput, observer);

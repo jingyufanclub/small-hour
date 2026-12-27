@@ -13,11 +13,13 @@ Import the store from `small-hour/durable/sqlite`, supply a synchronous SQLite 3
 
 `request` contains `scope`, `id`, `kind`, `version`, and JSON `input`. The combination of scope and ID identifies the operation. Reusing it with a different input or saved turn configuration raises `contract_conflict` before execution.
 
-Include revisions for instructions, context sources, provider settings, validators, and effect policy in your operation contract. Small Hour cannot detect changed callback code or captured variables. Without an explicit turn ID, the initial attempt ID becomes the turn ID.
+Version changing instructions, context sources, provider settings, validators and policy in your contract. The first attempt ID supplies a missing turn ID.
 
 ## What gets saved?
 
-The store commits a started record before loading context or calling the model. The first attempt uses the input it just stored. Each progress write must still match the active attempt. Progress includes call IDs, stop reasons, usage and accounting state, accepted choices, tool outcomes and receipt references.
+The store commits the start before loading context. By default it checkpoints progress through admission, dispatch, response, accounting and tools.
+
+For tool-free [recovery](model-recovery.md) with a runtime limited to one model call per attempt, set `progress: "single-call"` inside `recovery`. The step records one call ID before admission. Dispatch checks the active attempt again. Until completion or failure, its report says `unknown`. Use that ID to verify the [actual charge](spending-records.md) before authorizing recovery. Use this contract only with compatible readers and a new operation identity.
 
 Completion saves the full result, including reply, silence, structured, or rejected status. Replay requires a response record for the final hop. Older records may omit its stop reason. The charge may still need reconciliation. A saved rejection remains a rejection.
 
@@ -38,7 +40,7 @@ For eligible tool-free work, see [explicit recovery](model-recovery.md). A faile
 
 ## Transactions and cancellation
 
-Start, progress, completion, and failure use independent short transactions. An outer transaction prevents execution; no transaction stays open while awaiting the model. Concurrent starts serialize; only the record's creator runs new work. Storage errors propagate.
+Each write uses its own short transaction. Only the creator runs new work. An outer transaction prevents execution.
 
 On the first attempt, progress, completion and failure writes check the previous record in the same SQLite statement, preventing a stale result from replacing a changed turn. Recovery reads current attempt history so late reports can update their own archived evidence without replacing active work.
 

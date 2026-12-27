@@ -468,10 +468,6 @@ export class SqliteModelCallStore {
         const call = identity(context);
         const captured = request === undefined ? notRecorded : captureContent(() => request, this.capture);
         return this.transaction(() => {
-          if (this.database.prepare("SELECT 1 FROM model_calls WHERE call_id = ?").get(call.callId)) {
-            this.require(call.callId);
-            throw new ModelSpendError("call_exists", "This call already has a spending decision.");
-          }
           const offered = decision(synchronous(policy.quote(context, request)));
           let details = this.describe ? attributes(synchronous(this.describe(structuredClone(call)))) : {};
           const time = recordTime(this.now);
@@ -494,16 +490,20 @@ export class SqliteModelCallStore {
               break;
             }
           }
-          changed(this.database.prepare(`INSERT INTO model_calls
+          const inserted = this.database.prepare(`INSERT INTO model_calls
             (call_id, identity, budget_decision, reserved_amount, status, charged_amount, format_version, created_at, updated_at, model_input, application)
-            VALUES (?, ?, ?, ?, ?, ?, 4, ?, ?, ?, ?)`)
+            VALUES (?, ?, ?, ?, ?, ?, 4, ?, ?, ?, ?) ON CONFLICT(call_id) DO NOTHING`)
             .run(call.callId, canonicalJson(call), canonicalJson(offered), offered.denied ? 0 : offered.amount,
-              admitted ? "reserved" : "denied", admitted ? null : 0, time, time, canonicalJson(captured), canonicalJson(details)));
+              admitted ? "reserved" : "denied", admitted ? null : 0, time, time, canonicalJson(captured), canonicalJson(details));
+          if (Number(inserted.changes) === 0) {
+            this.require(call.callId);
+            throw new ModelSpendError("call_exists", "This call already has a spending decision.");
+          }
+          changed(inserted);
           changed(this.database.prepare(`INSERT INTO model_call_budgets (call_id, budget_key, created_at, updated_at)
             ${requestedScopes(selected)}
-            SELECT model_calls.call_id, requested.scope, model_calls.created_at, model_calls.updated_at
-            FROM model_calls CROSS JOIN requested WHERE model_calls.call_id = ?`)
-            .run(...selected, call.callId), selected.length);
+            SELECT ?, scope, ?, ? FROM requested`)
+            .run(...selected, call.callId, time, time), selected.length);
           return admitted;
         });
       },

@@ -202,6 +202,7 @@ export interface ToolCallRecord {
 }
 
 export interface TurnObserver {
+  singleCall?: { beforeDispatch(): void };
   checkpoint(report: Readonly<TurnReport>): void | Promise<void>;
 }
 

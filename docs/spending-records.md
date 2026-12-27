@@ -39,7 +39,7 @@ The call row's `status` and `charged_amount` own accounting. The saved provider 
 | `rejected` | Zero with confirmed non-dispatch, provider rejection or verified reconciliation. |
 | `unknown` | Estimated cost until reconciliation. |
 
-Admission commits before dispatch; each retry gets a new call ID. Settlement uses the frozen price quote. `inspectBudget(scope)` reports accepted, reserved, unknown and total amounts. Do not sum overlapping budgets as overall spending.
+Admission commits before dispatch. Each retry gets a new call ID. Duplicate IDs fail at insert, so pure pricing and attribute callbacks can run again before a conflict is detected. Settlement uses the frozen price quote. `inspectBudget(scope)` reports accepted, reserved, unknown and total amounts. Do not sum overlapping budgets as overall spending.
 
 `ModelSpendPolicy.quote` can return `{ denied: true, scopes, reason, evidence }` without invented pricing. A thrown policy error saves no decision. Scope selection is application-authorized.
 

@@ -25,13 +25,77 @@ function fixture(t: TestContext) {
 }
 function runtime(spend: SqliteModelCallStore, provider: ModelProvider, limit = 20) {
   return new SmallHourRuntime({ provider, persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
-    retry: { attempts: 1 }, modelCalls: spend.hooks({ quote: () => ({ scope: "budget", limit, amount: 10, pricing: { revision: 1 } }),
+    maxModelCalls: 1, retry: { attempts: 1 }, modelCalls: spend.hooks({ quote: () => ({ scope: "budget", limit, amount: 10, pricing: { revision: 1 } }),
       charge: tokens => tokens.freshInputTokens + tokens.outputTokens }) });
 }
 function decision(steps: SqliteModelStepStore) {
   return { action: "retry" as const, checkpoint: steps.inspect(request)!.checkpoint,
     reason: "Authorize another pure model attempt within the remaining budget", evidence: { policy: "pure-model-v1" } };
 }
+
+const single = { ...recovery, progress: "single-call" as const };
+
+test("one call records its ID before spending and only publishes the verified result once", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db), steps = new SqliteModelStepStore(db);
+  spend.initialize(); steps.initialize();
+  const progress: string[] = [];
+  db.function("observe_step", status => progress.push(String(status)));
+  db.exec(`CREATE TEMP TRIGGER watch_step AFTER UPDATE ON small_hour_model_steps
+    BEGIN SELECT observe_step(NEW.status); END`);
+  let calls = 0;
+  const model = new SmallHourRuntime({
+    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
+    maxModelCalls: 1, retry: { attempts: 1 },
+    modelCalls: spend.hooks({
+      quote(context) {
+        assert.equal(steps.inspect(request)?.report.modelCalls[0]?.callId, context.callId);
+        return { scope: "budget", limit: 10, amount: 10, pricing: {} };
+      },
+      charge: () => 3,
+    }),
+    provider: { name: "fixture", async complete() {
+      calls++;
+      const pending = steps.inspect(request)!.report.modelCalls[0]!;
+      assert.equal(pending.status, "unknown");
+      assert.equal(spend.inspect(pending.callId)?.status, "reserved");
+      return response;
+    } },
+  });
+  const completed = await steps.run(request, model, input, { recovery: single });
+  const replay = await steps.run(request, model, input, { recovery: single });
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.result, completed.result);
+  assert.equal(calls, 1);
+  assert.equal(spend.inspectBudget("budget").acceptedAmount, 3);
+  assert.equal(spend.inspect(completed.result.modelCalls[0]!.callId)?.checks.output?.verdict, "accepted");
+  assert.deepEqual(progress, ["started", "completed"]);
+});
+
+test("replacement during admission releases the stale reservation without dispatch", async t => {
+  const f = fixture(t), app = f.open(), other = f.open();
+  const hooks = app.spend.hooks({ quote: () => ({ scope: "budget", limit: 20, amount: 10, pricing: {} }), charge: () => 3 });
+  let calls = 0;
+  const model = new SmallHourRuntime({
+    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
+    maxModelCalls: 1, retry: { attempts: 1 },
+    provider: { name: "fixture", async complete() { calls++; return response; } },
+    modelCalls: { ...hooks, async admit(context) {
+      const allowed = hooks.admit(context);
+      const replacement = runtime(other.spend, { name: "fixture", async complete() { return response; } });
+      await other.steps.recover(request, replacement, input, decision(other.steps));
+      return allowed;
+    } },
+  });
+  await assert.rejects(app.steps.run(request, model, input, { recovery: single }), { code: "step_changed" });
+  assert.equal(calls, 0);
+  const state = app.steps.inspect(request)!;
+  assert.equal(state.status, "completed");
+  const old = state.attempts[0]?.report.modelCalls[0];
+  assert.ok(old);
+  assert.equal(app.spend.inspect(old.callId)?.status, "rejected");
+  assert.equal(app.spend.inspectBudget("budget").totalAmount, 3);
+});
 
 test("each spending callback sees the committed progress of its own provider attempt", async t => {
   const f = fixture(t), app = f.open(), observer = f.open();
@@ -158,7 +222,7 @@ for (const failure of ["transport", "missing-usage", "settlement-write"] as cons
 test("an explicit recovery decision cannot release unknown money to buy another provider call", async t => {
   const app = fixture(t).open(); let calls = 0;
   const model = runtime(app.spend, { name: "fixture", async complete() { calls++; throw new Error("response lost"); } }, 10);
-  await assert.rejects(app.steps.run(request, model, input, { recovery }), { code: "provider_failed" });
+  await assert.rejects(app.steps.run(request, model, input, { recovery: single }), { code: "provider_failed" });
   const oldCall = app.steps.inspect(request)?.report.modelCalls[0];
   assert.ok(oldCall);
   await assert.rejects(app.steps.recover(request, model, input, decision(app.steps)), { code: "model_call_denied" });

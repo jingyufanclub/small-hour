@@ -156,11 +156,18 @@ export class SmallHourRuntime {
         throw new RuntimeError("model validation evidence could not be saved", "model_call_check_failed", { cause });
       }
     };
-    const checkpoint = async () => {
+    const checkpoint = async (phase?: "admission" | "dispatch") => {
+      if (!observer || (observer.singleCall && !phase)) return;
       updateTrace();
-      if (!observer) return;
-      try { await timeout.run(() => observer.checkpoint(structuredClone(report))); }
-      catch (cause) {
+      try {
+        await timeout.run(() => {
+          if (observer.singleCall && phase === "dispatch") return observer.singleCall.beforeDispatch();
+          const progress = structuredClone(report);
+          // This is the only intermediate snapshot. It must never imply that dispatch is still safe.
+          if (observer.singleCall) progress.modelCalls[0]!.status = "unknown";
+          return observer.checkpoint(progress);
+        });
+      } catch (cause) {
         timeout.check();
         throw new RuntimeError("turn checkpoint failed", "checkpoint_failed", { cause });
       }
@@ -191,6 +198,9 @@ export class SmallHourRuntime {
       if (input.choice) {
         if (this.tools.has(choiceName)) throw new RuntimeError(`choice tool conflicts with registered tool: ${choiceName}`, "choice_tool_conflict");
         tools.unshift({ name: choiceName, description: input.choice.description, inputSchema: input.choice.inputSchema, strict: input.choice.strict ?? true });
+      }
+      if (observer?.singleCall && (this.maxModelCalls !== 1 || tools.length)) {
+        throw new TypeError("Single-call progress requires a tool-free turn limited to one model call.");
       }
       if (tools.length && this.options.provider.capabilities?.tools === false) throw new RuntimeError("provider does not support tools", "tools_unsupported");
       const [persona, memory] = await Promise.all([

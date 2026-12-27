@@ -13,7 +13,7 @@ export async function completeModelCall(
   request: ProviderRequest,
   context: TurnContext,
   report: TurnReport,
-  options: { retry: RetryPolicy; maxModelCalls: number; hooks?: ModelCallHooks; deadline: TurnDeadline; checkpoint?: () => Promise<void>; trace?: TurnTrace },
+  options: { retry: RetryPolicy; maxModelCalls: number; hooks?: ModelCallHooks; deadline: TurnDeadline; checkpoint?: (phase?: "admission" | "dispatch") => Promise<void>; trace?: TurnTrace },
 ): Promise<{ response: ProviderResponse; call: ModelCallRecord }> {
   const { signal } = context;
   const { deadline } = options;
@@ -41,7 +41,7 @@ export async function completeModelCall(
       try {
         const callIndex = report.modelCalls.length;
         report.modelCalls.push(call);
-        await options.checkpoint?.();
+        await options.checkpoint?.("admission");
         let admitted: boolean | undefined;
         if (options.hooks?.admit) {
           try {
@@ -78,7 +78,7 @@ export async function completeModelCall(
         try {
           if (options.checkpoint) {
             call.status = "unknown";
-            try { await options.checkpoint(); }
+            try { await options.checkpoint("dispatch"); }
             finally { call.status = "not_started"; }
           }
           response = await deadline.run(() => {
