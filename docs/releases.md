@@ -1,9 +1,9 @@
 # Install and upgrade
 
-Requires Node.js 26.10+ with ESM imports. Install the built [0.18.4 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.18.4):
+Requires Node.js 26.10+ with ESM imports. Install the built [0.19.0 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.19.0):
 
 ```sh
-npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.18.4/small-hour-0.18.4.tgz
+npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.19.0/small-hour-0.19.0.tgz
 ```
 
 Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Releases include `SHA256SUMS`.
@@ -12,7 +12,7 @@ Artifacts include JavaScript and TypeScript declarations. Public npm publication
 
 ## Spending balances
 
-On this source revision, stop writers, back up the whole database and run `SqliteModelCallStore.initialize()` before starting any calls. First setup builds `model_budget_balances` from format 4 calls and memberships. Allow space for one row per key and time for a one-time history read. Reopening skips the build. Start matching writers together.
+For 0.19.0, stop writers, back up the whole database and run `SqliteModelCallStore.initialize()` before starting any calls. First setup builds `model_budget_balances` from format 4 calls and memberships. Allow space for one row per key and time for a one-time history read. Reopening skips the build. Start matching writers together.
 
 Use well-formed Unicode budget keys. A split surrogate pair can leave a saved scope and its SQLite key inconsistent, blocking the build.
 
