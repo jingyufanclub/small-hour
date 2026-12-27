@@ -177,6 +177,31 @@ test("revocation during an ambiguous send cannot erase uncertainty or authorize 
   assert.equal(delivery(app.runner.inspect(product)).status, "uncertain");
 });
 
+test("a delayed sink cannot use a replacement worker's live lease to send", async t => {
+  const f = fixture(t), waiting = gate(), replacement = gate(), resume = gate(), finish = gate();
+  let sends = 0;
+  const a = f.open([workflow({ idempotency: "key", async send(_, context) {
+    waiting.resolve(); await resume.promise;
+    context.assertActive(); sends++; return accepted;
+  } })]);
+  const b = f.open([workflow({ idempotency: "key", async send(_, context) {
+    replacement.resolve(); await finish.promise;
+    context.assertActive(); sends++; return accepted;
+  } })]);
+  a.runner.enqueue(product, schedule);
+  const stale = a.runner.runNext(); await waiting.promise;
+  f.advance(200);
+  const current = b.runner.runNext(); await replacement.promise;
+  resume.resolve();
+  try {
+    await assert.rejects(stale, { code: "claim_lost" });
+    assert.equal(sends, 0);
+    assert.equal(b.runner.inspect(product)?.status, "running");
+  } finally { finish.resolve(); }
+  assert.equal((await current)?.status, "completed");
+  assert.equal(sends, 1);
+});
+
 test("late receipts survive claim loss but cannot give the stale worker ownership", async t => {
   const f = fixture(t), entered = gate(), release = gate(); let sends = 0;
   const definition = workflow({ idempotency: "none", async send() { sends++; entered.resolve(); await release.promise; return accepted; } });

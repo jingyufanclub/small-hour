@@ -260,9 +260,13 @@ test("cancellation before entry causes no work and cancellation after a local co
   const definition = workflow([save("first"), { id: "model", kind: "model", prepare: context => ({
     runtime: model({ name: "fixture", async complete() {
       other.runner.cancel(context.task, "owner_cancelled");
+      other.db.exec("DELETE FROM permission");
       return { content: [{ type: "text", text: "finished response" }], stopReason: "end_turn" };
     } }), input: { agentId: "a", input: "work", allowedTools: [] },
-  }) }, save("second")]);
+  }) }, save("second")], { authorize() {
+    if (!app.db.prepare("SELECT allowed FROM permission").get()) throw new Error("permission record unavailable");
+    return { status: "allow" };
+  } });
   const app = f.open([definition]), other = f.open([definition]);
   app.runner.enqueue(task, schedule); app.runner.cancel(task, "owner_cancelled");
   assert.equal(await app.runner.runNext(), undefined);
@@ -477,6 +481,33 @@ test("cancelling a recovered task keeps its later unknown model work in the conc
   } finally { release.resolve(); }
   await assert.rejects(pending, { code: "claim_lost" });
   assert.equal(b.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
+});
+
+test("worker abort rolls back local work before a conflicting permission verdict", async t => {
+  const controller = new AbortController();
+  const app = fixture(t).open([workflow([{ ...save(), execute(db, context) {
+    const result = save().execute(db, context);
+    controller.abort();
+    return result;
+  } }], { authorize: ({ signal }) => signal?.aborted ? { status: "rejected", reason: "access_denied" } : { status: "allow" } })]);
+  app.runner.enqueue(task, schedule);
+  const result = await app.runner.run(task, { signal: controller.signal });
+  assert.equal(result?.status, "deferred");
+  assert.equal(result.reason, "worker_aborted");
+  assert.equal(result.steps[0]?.status, "not_started");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 0);
+});
+
+test("a lease expiring during the permission check prevents even entering the local step", async t => {
+  const f = fixture(t), execute = t.mock.fn(save().execute);
+  const app = f.open([workflow([{ ...save(), execute }], { authorize() {
+    f.advance(200);
+    return { status: "allow" };
+  } })]);
+  app.runner.enqueue(task, schedule);
+  await assert.rejects(app.runner.runNext(), { code: "claim_lost" });
+  assert.equal(execute.mock.callCount(), 0);
+  assert.equal(app.runner.inspect(task)?.steps[0]?.status, "not_started");
 });
 
 test("a local step cannot commit after its claim expires", async t => {

@@ -16,7 +16,7 @@ A workflow has `kind`, `version`, ordered unique step IDs, and synchronous `auth
 | `model` | Synchronous `prepare(context)` returns `{ runtime, input }`. |
 | `delivery` | App-supplied sending function; must be the only step. See [delivery](delivery.md). |
 
-Context includes the task, step ID, preceding results, signal, and `assertActive()`. Preparation, parsing, authorization, and retry selection must have no effects.
+Context includes the task, step ID, preceding results, signal, and `assertActive()`. Preparation, parsing, authorization, and retry selection must have no effects. The runner checks the live claim and cancellation after evaluating permission, so `authorize` can run for a task another worker has just cancelled or taken over.
 
 `enqueue(request, { concurrencyScope, dueAt, maxAttempts })` saves the [identity](local-operations.md#identity-and-results), input, steps, and original schedule. Exact duplicates return existing state. SQLite rejects contract updates and conflicting replacements. Enqueue can join a transaction; acceptance requires commit.
 
@@ -30,7 +30,7 @@ flowchart LR
     App -->|runNext| Next[Next eligible task]
     Exact --> Claim[Same claim checks]
     Next --> Claim
-    Claim -->|claimed| Steps[Authorize and execute steps]
+    Claim -->|claimed| Steps[Authorize and verify the live claim before effects]
     Claim -->|unavailable| Idle[Return undefined]
     Steps --> Saved[Save progress and return state]
     Steps -->|Opted-in admission refusal| Pause[Pause]

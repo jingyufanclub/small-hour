@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { EmptyMemorySource, SmallHourRuntime, StaticPersonaSource, type ProviderRequest } from "../src/index.js";
 import { SqliteTaskRunner, type TaskState, type TaskWorkflow } from "../src/durable/sqlite.js";
@@ -51,6 +51,21 @@ function decision(state: TaskState) {
   return { stepId: "compose", action: "retry" as const, checkpoint: model.checkpoint,
     reason: "Application permits recovery", evidence: { policy: 1 } };
 }
+
+test("a model and a local commit check the live claim without repeatedly fetching the task contract", async t => {
+  const f = fixture(t), { runner } = f.open();
+  runner.enqueue(task, timing);
+  const reads = t.mock.method(StatementSync.prototype, "get");
+  const result = await runner.run(task);
+  assert.equal(result?.status, "completed");
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(result.steps.map(step => step.status), ["completed", "completed"]);
+  const taskReads = reads.mock.calls.map(call => (call.this as StatementSync).columns()
+    .filter(column => column.table === "small_hour_tasks")).filter(columns => columns.length);
+  const fullReads = taskReads.filter(columns => columns.some(column => column.column?.endsWith("_json")));
+  assert.ok(fullReads.length > 0 && fullReads.length <= 3, `fetched task JSON ${fullReads.length} times`);
+  assert.ok(taskReads.length <= 17, `queried the task ${taskReads.length} times`);
+});
 
 test("accepted input survives another writer before the first model checkpoint", async t => {
   const f = fixture(t), first = f.open(); first.runner.enqueue(task, timing);
