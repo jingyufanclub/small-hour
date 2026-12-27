@@ -297,6 +297,73 @@ function storedRecord(row: Record<string, unknown>): StoredModelCall {
   }
 }
 
+function contribution(state: "accepted" | "reserved" | "unknown", row: "c" | "NEW" | "OLD"): string {
+  const value = state === "accepted" ? "charged_amount" : "reserved_amount";
+  return `CASE WHEN ${row}.status = '${state}' THEN ${row}.${value} ELSE 0 END`;
+}
+
+function initializeBalances(db: SqliteDatabase, rebuild: boolean): void {
+  const installed = db.prepare(`SELECT count(*) AS n FROM sqlite_schema
+    WHERE (type = 'table' AND name = 'model_budget_balances')
+       OR (type = 'trigger' AND name IN ('model_budget_add','model_budget_settle'))`).get() as { n: number };
+  if (installed.n !== 0 && installed.n !== 3) {
+    throw new ModelSpendError("invalid_record", "Incomplete spending balance schema.");
+  }
+  if (!rebuild && installed.n === 3) return;
+
+  const invalid = db.prepare(`WITH decisions AS (
+    SELECT call_id, COALESCE(json_extract(budget_decision, '$.scopes'),
+      json_array(json_extract(budget_decision, '$.scope'))) AS keys
+    FROM model_calls
+  )
+  SELECT 1 FROM model_calls WHERE format_version <> 4 OR (${validAmounts}) IS NOT TRUE
+  UNION ALL SELECT 1 FROM decisions d
+    WHERE json_array_length(d.keys) = 0
+       OR json_array_length(d.keys) <> (SELECT count(*) FROM model_call_budgets WHERE call_id = d.call_id)
+       OR json_array_length(d.keys) <> (
+         SELECT count(DISTINCT b.budget_key) FROM json_each(d.keys) k
+         JOIN model_call_budgets b ON b.call_id = d.call_id
+           AND b.budget_key = CASE k.type WHEN 'object' THEN json_extract(k.value, '$.scope') ELSE k.value END)
+  UNION ALL SELECT 1 FROM model_call_budgets b WHERE NOT EXISTS (SELECT 1 FROM model_calls WHERE call_id = b.call_id)
+  LIMIT 1`).get();
+  if (invalid) throw new ModelSpendError("invalid_record", "Cannot rebuild balances from inconsistent spending records.");
+
+  if (installed.n === 0) db.exec(`
+    CREATE TABLE model_budget_balances (
+      budget_key TEXT PRIMARY KEY,
+      accepted INTEGER NOT NULL CHECK (accepted >= 0),
+      reserved INTEGER NOT NULL CHECK (reserved >= 0),
+      unknown INTEGER NOT NULL CHECK (unknown >= 0)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TRIGGER model_budget_add AFTER INSERT ON model_call_budgets BEGIN
+      INSERT INTO model_budget_balances
+        SELECT NEW.budget_key, ${contribution("accepted", "c")}, ${contribution("reserved", "c")}, ${contribution("unknown", "c")}
+        FROM model_calls c WHERE c.call_id = NEW.call_id
+          AND (c.status <> 'denied' OR NOT EXISTS (
+            SELECT 1 FROM model_call_budgets WHERE budget_key = NEW.budget_key AND call_id <> NEW.call_id))
+        ON CONFLICT(budget_key) DO UPDATE SET accepted = accepted + excluded.accepted,
+          reserved = reserved + excluded.reserved, unknown = unknown + excluded.unknown;
+      SELECT RAISE(ABORT, 'Missing budget reservation') WHERE changes() <> 1
+        AND (SELECT status FROM model_calls WHERE call_id = NEW.call_id) <> 'denied';
+    END;
+
+    CREATE TRIGGER model_budget_settle AFTER UPDATE OF status, charged_amount, reserved_amount ON model_calls BEGIN
+      UPDATE model_budget_balances SET
+        accepted = accepted - ${contribution("accepted", "OLD")} + ${contribution("accepted", "NEW")},
+        reserved = reserved - ${contribution("reserved", "OLD")} + ${contribution("reserved", "NEW")},
+        unknown = unknown - ${contribution("unknown", "OLD")} + ${contribution("unknown", "NEW")}
+      WHERE budget_key IN (SELECT budget_key FROM model_call_budgets WHERE call_id = NEW.call_id);
+      SELECT RAISE(ABORT, 'Missing budget settlement') WHERE changes() <>
+        (SELECT count(*) FROM model_call_budgets WHERE call_id = NEW.call_id);
+    END;`);
+
+  db.exec(`DELETE FROM model_budget_balances;
+    INSERT INTO model_budget_balances
+      SELECT b.budget_key, sum(${contribution("accepted", "c")}), sum(${contribution("reserved", "c")}), sum(${contribution("unknown", "c")})
+      FROM model_call_budgets b JOIN model_calls c ON c.call_id = b.call_id GROUP BY b.budget_key;`);
+}
+
 export class SqliteModelCallStore {
   private readonly now: () => number;
   private readonly capture?: { maxBytes: number };
@@ -313,7 +380,7 @@ export class SqliteModelCallStore {
     }
   }
 
-  initialize(): void {
+  initialize(options: { rebuildBalances?: boolean } = {}): void {
     const db = this.database;
     db.exec("SAVEPOINT small_hour_spending_schema");
     try {
@@ -359,6 +426,7 @@ export class SqliteModelCallStore {
       CREATE INDEX IF NOT EXISTS model_call_budgets_lookup ON model_call_budgets (budget_key, call_id);
       CREATE INDEX IF NOT EXISTS model_calls_turn ON model_calls (json_extract(identity, '$.agentId'), json_extract(identity, '$.turnId'));
       CREATE INDEX IF NOT EXISTS model_calls_trace ON model_calls (json_extract(identity, '$.trace.traceId'));`);
+      initializeBalances(db, options.rebuildBalances === true);
       db.exec("RELEASE SAVEPOINT small_hour_spending_schema");
     } catch (cause) {
       try { db.exec("ROLLBACK TO SAVEPOINT small_hour_spending_schema"); db.exec("RELEASE SAVEPOINT small_hour_spending_schema"); }
@@ -481,15 +549,11 @@ export class SqliteModelCallStore {
 
   private readBudgets(selected: readonly string[]): ModelSpendBudget[] {
     const result = this.database.prepare(`${requestedScopes(selected)}
-    SELECT json_group_object(requested.position, (
-      SELECT json_object(
-        'accepted', COALESCE(SUM(CASE WHEN status = 'accepted' THEN charged_amount ELSE 0 END), 0),
-        'reserved', COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_amount ELSE 0 END), 0),
-        'unknown', COALESCE(SUM(CASE WHEN status = 'unknown' THEN reserved_amount ELSE 0 END), 0),
-        'invalid', COALESCE(SUM(CASE WHEN format_version = 4 AND (${validAmounts}) THEN 0 ELSE 1 END), 0))
-      FROM model_call_budgets AS membership LEFT JOIN model_calls AS spending
-        ON spending.call_id = membership.call_id WHERE membership.budget_key = requested.scope
-    )) AS totals FROM requested`).get(...selected) as { totals: string };
+    SELECT json_group_object(requested.position, json_object(
+      'accepted', coalesce(b.accepted, 0), 'reserved', coalesce(b.reserved, 0), 'unknown', coalesce(b.unknown, 0),
+      'invalid', CASE WHEN b.budget_key IS NULL THEN EXISTS (
+        SELECT 1 FROM model_call_budgets WHERE budget_key = requested.scope) ELSE 0 END
+    )) AS totals FROM requested LEFT JOIN model_budget_balances b ON b.budget_key = requested.scope`).get(...selected) as { totals: string };
     try {
       const totals = JSON.parse(result.totals) as Record<string, Record<string, unknown>>;
       return selected.map((_, index) => {

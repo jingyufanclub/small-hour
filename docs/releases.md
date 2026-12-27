@@ -10,9 +10,15 @@ Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Release
 
 Artifacts include JavaScript and TypeScript declarations. Public npm publication is not configured. Source installs require `nvm use`, `npm ci`, and `npm run build` at a pinned commit.
 
+## Spending balances
+
+On this source revision, stop writers, back up the whole database and run `SqliteModelCallStore.initialize()` before starting any calls. First setup builds `model_budget_balances` from format 4 calls and memberships. Allow space for one row per key and time for a one-time history read. Reopening skips the build. Start matching writers together.
+
+Keep accounting and membership writes inside the store. Direct edits, pruning or disabling triggers can invalidate totals without being detected on a read. With writers stopped, `initialize({ rebuildBalances: true })` reconstructs balances from intact call and membership records. Inconsistent amounts or scope links can prevent setup. Correct the source records from evidence before retrying. If setup fails, its changes roll back. Follow the [rollback procedure](#rollback-and-older-versions) before resuming on older code.
+
 ## Model-call evidence
 
-Use `SqliteModelCallStore` in place of `SqliteModelSpendStore`; inspection returns `StoredModelCall`. This store requires a fresh schema and creates `model_calls` and `model_call_budgets` directly. Existing spending tables and the earlier call schema are refused to prevent starting a second allowance. The current call schema is format 4. No data migration or backfill is supplied.
+Use `SqliteModelCallStore` in place of `SqliteModelSpendStore`; inspection returns `StoredModelCall`. The store creates `model_calls` and `model_call_budgets` on a fresh database. Legacy `small_hour_model_spend` tables and the earlier request schema are refused to prevent starting a second allowance. The balance build does not convert legacy stores.
 
 Call-store hooks receive normalized request/completion evidence and support validation checks. Wrappers must forward the additional arguments and `check` hook. Content capture is opt-in and independent of diagnostic tracing. See the [current record contract](spending-records.md) and [schema](storage-schema.md).
 

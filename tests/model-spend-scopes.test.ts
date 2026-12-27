@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync, StatementSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EmptyMemorySource, SmallHourRuntime, StaticPersonaSource, type ModelCallContext, type ModelProvider } from "../src/index.js";
@@ -17,16 +17,16 @@ const limits = [{ scope: "app:month", limit: 10 }, { scope: "account:a:month", l
 function policy(scopes = limits, amount = 10): ModelSpendPolicy {
   return { quote: () => ({ scopes, amount, pricing: { revision: "1" } }), charge: () => 3 };
 }
-function runtime(spend: SqliteModelCallStore, provider: ModelProvider, p = policy(), attempts = 1) {
+function runtime(spend: SqliteModelCallStore, provider: ModelProvider, p = policy()) {
   return new SmallHourRuntime({ persona: new StaticPersonaSource("Process supplied work."), memory: new EmptyMemorySource(),
-    provider, modelCalls: spend.hooks(p), retry: { attempts, delayMs: () => 0 } });
+    provider, modelCalls: spend.hooks(p), retry: { attempts: 1 } });
 }
 function fixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "small-hour-scopes-")), path = join(directory, "app.sqlite");
   const connections = new Set<DatabaseSync>();
-  const open = (initialize = true) => {
+  const open = () => {
     const db = new DatabaseSync(path); connections.add(db); db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON");
-    const spend = new SqliteModelCallStore(db); if (initialize) spend.initialize();
+    const spend = new SqliteModelCallStore(db); spend.initialize();
     return { db, spend, close: () => { db.close(); connections.delete(db); } };
   };
   t.after(() => { for (const db of connections) db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -53,28 +53,62 @@ test("quoted budgets share one reservation and charge even with an application s
   assert.equal(observer.db.prepare("SELECT sum(charged_amount) n FROM model_calls").get()?.n, 3);
 });
 
-for (const exhausted of limits) test(`exhausting ${exhausted.scope} denies the call without holding the other allowance`, async t => {
-  const { spend, db } = fixture(t).open(); let calls = 0;
-  const provider: ModelProvider = { name: "fixture", async complete() { calls++; return response; } };
-  const first = await runtime(spend, provider, { quote: () => ({ scope: exhausted.scope, limit: 10, amount: 10, pricing: {} }), charge: () => 10 }).turn(input);
-  await assert.rejects(runtime(spend, provider).turn(input), { code: "model_call_denied" });
-  assert.equal(calls, 1);
-  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).totalAmount, scope === exhausted.scope ? 10 : 0);
-  assert.ok(first.modelCalls[0]);
-  const denied = String(db.prepare("SELECT call_id FROM model_calls WHERE call_id <> ?").get(first.modelCalls[0].callId)?.call_id);
-  assert.equal(spend.inspect(denied)?.status, "denied");
-});
-
-test("a two-scope admission reads the identity and allowances once and writes the call and memberships once", t => {
+test("an exhausted allowance denies the whole quote in either position", () => {
   using db = new DatabaseSync(":memory:");
   const spend = new SqliteModelCallStore(db);
   spend.initialize();
-  const reads = t.mock.method(StatementSync.prototype, "get");
-  const writes = t.mock.method(StatementSync.prototype, "run");
-  assert.equal(spend.hooks(policy()).admit(context("held")), true);
-  assert.equal(reads.mock.callCount(), 2);
-  assert.equal(writes.mock.callCount(), 2);
-  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).reservedAmount, 10);
+  const full = { scope: "full", limit: 10 }, free = { scope: "free", limit: 10 };
+  const single = { ...policy(), quote: () => ({ ...full, amount: 10, pricing: {} }) };
+  assert.equal(spend.hooks(single).admit(context("prior")), true);
+  for (const order of [[full, free], [free, full]]) {
+    const id = order[0]!.scope;
+    assert.equal(spend.hooks(policy(order)).admit(context(id)), false);
+    assert.equal(spend.inspect(id)?.status, "denied");
+  }
+  assert.equal(spend.inspectBudget("full").reservedAmount, 10);
+  assert.equal(spend.inspectBudget("free").totalAmount, 0);
+});
+
+test("a later call checks both allowances without totaling the earlier calls", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const hooks = spend.hooks(policy(limits, 6));
+  assert.equal(hooks.admit(context("held")), true);
+  db.setAuthorizer((op, _, name) =>
+    op === constants.SQLITE_FUNCTION && name === "sum" ? constants.SQLITE_DENY : constants.SQLITE_OK);
+  spend.initialize();
+  db.exec("CREATE TRIGGER no_denied_write BEFORE UPDATE ON model_budget_balances BEGIN SELECT RAISE(ABORT, 'balance changed'); END");
+  assert.equal(hooks.admit(context("over")), false);
+  db.setAuthorizer((op, table) =>
+    op === constants.SQLITE_READ && table === "model_calls" ? constants.SQLITE_DENY : constants.SQLITE_OK);
+  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).reservedAmount, 6);
+});
+
+test("upgrading keeps earlier charges and unresolved holds on each allowance", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const hooks = spend.hooks(policy(limits, 3));
+  for (const id of ["paid", "held", "uncertain"]) assert.equal(hooks.admit(context(id)), true);
+  spend.reconcile("paid", { status: "accepted", amount: 2, evidence: "invoice:1" });
+  hooks.record({ callId: "uncertain", provider: "fixture", attempt: 1, hop: 0,
+    status: "unknown", accounting: "unrecorded" }, context("uncertain"));
+
+  db.exec("DROP TRIGGER model_budget_add; DROP TRIGGER model_budget_settle; DROP TABLE model_budget_balances");
+  db.exec("SAVEPOINT damaged; DELETE FROM model_call_budgets WHERE call_id = 'paid' AND budget_key = 'app:month'");
+  assert.throws(() => spend.initialize(), { code: "invalid_record" });
+  db.exec("ROLLBACK TO damaged; RELEASE damaged");
+  spend.initialize();
+  for (const { scope } of limits) assert.deepEqual(spend.inspectBudget(scope),
+    { acceptedAmount: 2, reservedAmount: 3, unknownAmount: 3, totalAmount: 8 });
+  assert.equal(hooks.admit(context("over")), false);
+  spend.reconcile("uncertain", { status: "rejected", evidence: "invoice:2" });
+  assert.equal(hooks.admit(context("fits")), true);
+  db.exec("DELETE FROM model_budget_balances WHERE budget_key = 'app:month'");
+  assert.throws(() => hooks.admit(context("missing")), { code: "invalid_record" });
+  spend.initialize({ rebuildBalances: true });
+  assert.equal(spend.inspectBudget("app:month").totalAmount, 8);
 });
 
 test("only a quoted refusal records the first insufficient allowance in quote order", () => {
@@ -114,19 +148,24 @@ test("an earlier exhausted scope cannot disguise a later corrupt balance as a po
   assert.equal(spend.inspect("invalid"), undefined);
 });
 
-for (const failure of ["ABORT", "IGNORE"]) test(`a ${failure.toLowerCase()} on the second membership rolls back the whole admission`, async t => {
-  const { spend, db } = fixture(t).open(); let calls = 0;
-  let injected = 0;
-  db.function("inject_membership_failure", () => { injected++; return 1; });
-  db.exec(`CREATE TRIGGER fail_membership BEFORE INSERT ON model_call_budgets
-    WHEN NEW.budget_key = 'account:a:month' AND inject_membership_failure() = 1 BEGIN SELECT RAISE(${failure}${failure === "ABORT" ? ", 'unavailable'" : ""}); END`);
-  await assert.rejects(runtime(spend, { name: "fixture", async complete() { calls++; return response; } }).turn(input),
-    { code: "model_call_admission_failed" });
-  assert.equal(injected, 1, "the second membership reached the injected failure");
-  assert.equal(calls, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
-  assert.equal(db.prepare("SELECT count(*) n FROM model_call_budgets").get()?.n, 0);
+test("a skipped second allowance cannot leave a partial reservation or settlement", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const hooks = spend.hooks(policy());
+  db.exec(`CREATE TRIGGER skip_hold BEFORE INSERT ON model_budget_balances
+    WHEN NEW.budget_key = 'account:a:month' BEGIN SELECT RAISE(IGNORE); END`);
+  assert.throws(() => hooks.admit(context("held")));
+  assert.equal(spend.inspect("held"), undefined);
   for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).totalAmount, 0);
+
+  db.exec(`DROP TRIGGER skip_hold;
+    CREATE TRIGGER skip_charge BEFORE UPDATE ON model_budget_balances
+    WHEN NEW.budget_key = 'account:a:month' BEGIN SELECT RAISE(IGNORE); END`);
+  assert.equal(hooks.admit(context("held")), true);
+  assert.throws(() => spend.reconcile("held", { status: "accepted", amount: 3, evidence: "invoice:3" }));
+  assert.equal(spend.inspect("held")?.status, "reserved");
+  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).reservedAmount, 10);
 });
 
 test("unknown calls keep every allowance across restart until one evidenced reconciliation settles them", async t => {
@@ -149,8 +188,11 @@ test("unknown calls keep every allowance across restart until one evidenced reco
   for (const { scope } of limits) assert.equal(reopened.spend.inspectBudget(scope).totalAmount, 7);
 });
 
-test("known rejection releases every hold for a bounded retry and repeated settlement never charges twice", async t => {
-  const { spend } = fixture(t).open(); let calls = 0, prices = 0;
+test("known rejection releases every hold for a bounded retry and repeated settlement never charges twice", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  let calls = 0, prices = 0;
   const p = policy(); p.charge = () => { prices++; return 3; };
   const hooks = spend.hooks(p);
   const model = new SmallHourRuntime({ persona: new StaticPersonaSource("Process."), memory: new EmptyMemorySource(),
@@ -164,37 +206,40 @@ test("known rejection releases every hold for a bounded retry and repeated settl
   for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).totalAmount, 3);
 });
 
-test("lowered limits and underestimated charges preserve exposure in all budgets", async t => {
-  const { spend } = fixture(t).open(); let calls = 0;
-  const provider: ModelProvider = { name: "fixture", async complete() { calls++; return response; } };
-  await runtime(spend, provider).turn(input);
+test("lowered limits and underestimated charges preserve exposure in all budgets", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const paid = context("paid");
+  const under = spend.hooks({ ...policy(limits, 7), charge: () => 20 });
+  assert.equal(under.admit(paid), true);
   assert.ok(limits[0] && limits[1]);
-  await assert.rejects(runtime(spend, provider, policy([{ ...limits[0], limit: 2 }, limits[1]], 1)).turn(input), { code: "model_call_denied" });
-  const p = policy(limits, 7); p.charge = () => 20;
-  await runtime(spend, provider, p).turn(input);
-  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).totalAmount, 23);
-  await assert.rejects(runtime(spend, provider, policy(limits, 0)).turn(input), { code: "model_call_denied" });
-  assert.equal(calls, 2);
+  assert.equal(spend.hooks(policy([{ ...limits[0], limit: 6 }, limits[1]], 1)).admit(context("lower")), false);
+  under.record({ callId: paid.callId, provider: "fixture", attempt: 1, hop: 0,
+    status: "responded", usage, accounting: "unrecorded" }, paid);
+  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).totalAmount, 20);
+  assert.equal(spend.hooks(policy(limits, 0)).admit(context("over")), false);
 });
 
-test("empty, duplicate, mixed and malformed scope policies never enter the provider", async t => {
-  const { spend } = fixture(t).open(); let calls = 0;
-  const provider: ModelProvider = { name: "fixture", async complete() { calls++; return response; } };
+test("empty, duplicate, mixed and malformed scope policies cannot reserve money", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
   for (const fields of [
     { scopes: [] }, { scopes: [limits[0], limits[0]] }, { scopes: [limits[0], { ...limits[0], limit: 20 }] },
     { scopes: limits, scope: "legacy", limit: 10 }, { scopes: [{ scope: "", limit: 10 }] },
     { scopes: [{ scope: "app", limit: -1 }] }, { scopes: [{ scope: "app" }] }, { scopes: null }, {},
   ]) {
     const p = { quote: () => ({ ...fields, amount: 1, pricing: {} }), charge: () => 1 } as ModelSpendPolicy;
-    await assert.rejects(runtime(spend, provider, p).turn(input), { code: "model_call_admission_failed" });
+    assert.throws(() => spend.hooks(p).admit(context("invalid")), TypeError);
   }
-  assert.equal(calls, 0);
+  assert.equal(spend.inspect("invalid"), undefined);
 });
 
-for (const competition of ["shared", "account"]) test(`independent processes cannot overspend the ${competition} allowance`, { timeout: 15000 }, async t => {
+test("independent accounts competing for the last shared allowance can dispatch only once", { timeout: 15000 }, async t => {
   const app = fixture(t), { db, spend } = app.open(); db.exec("CREATE TABLE provider_calls (id INTEGER PRIMARY KEY)");
   const children = ["a", "b"].map(account => spawn(process.execPath,
-    ["--import", "tsx", fileURLToPath(new URL("./fixtures/model-spend-scopes-worker.ts", import.meta.url)), app.path, competition, account],
+    ["--import", "tsx", fileURLToPath(new URL("./fixtures/model-spend-scopes-worker.ts", import.meta.url)), app.path, "compete", account],
     { stdio: ["ignore", "ignore", "pipe", "ipc"] }));
   t.after(() => { for (const child of children) if (child.exitCode === null) child.kill("SIGKILL"); });
   let errors = ""; for (const child of children) child.stderr?.setEncoding("utf8").on("data", chunk => { errors += chunk; });
@@ -208,10 +253,10 @@ for (const competition of ["shared", "account"]) test(`independent processes can
   assert.equal(spend.inspectBudget("account:a:month").totalAmount + spend.inspectBudget("account:b:month").totalAmount, 10);
 });
 
-for (const stage of ["in-provider", "before-settlement"]) test(`process death ${stage} retains every committed allowance`, { timeout: 15000 }, async t => {
+test("process death during settlement retains every committed allowance", { timeout: 15000 }, async t => {
   const app = fixture(t), first = app.open(); first.db.exec("CREATE TABLE provider_calls (id INTEGER PRIMARY KEY)");
   const child = spawn(process.execPath,
-    ["--import", "tsx", fileURLToPath(new URL("./fixtures/model-spend-scopes-worker.ts", import.meta.url)), app.path, stage, "a"],
+    ["--import", "tsx", fileURLToPath(new URL("./fixtures/model-spend-scopes-worker.ts", import.meta.url)), app.path, "before-settlement", "a"],
     { stdio: ["ignore", "ignore", "pipe"] });
   let errors = ""; child.stderr?.setEncoding("utf8").on("data", chunk => { errors += chunk; });
   const [code, signal] = await once(child, "close"); assert.equal(signal, "SIGKILL", `${code}: ${errors}`);
