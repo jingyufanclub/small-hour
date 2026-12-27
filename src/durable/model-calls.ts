@@ -57,7 +57,7 @@ export interface ModelCallStoreOptions extends DurableClockOptions {
   attributes?(identity: Readonly<CallIdentity>): ModelCallAttributes;
   limitAttributes?(exceeded: Readonly<ModelSpendScope & { totalAmount: number; amount: number }>): ModelCallAttributes;
 }
-type QuotedStoredModelCall = RecordTimestamps & ModelCallEvidence & {
+type QuotedCall = RecordTimestamps & {
   context: CallIdentity;
   quote: ModelSpendQuote;
   denial?: never;
@@ -69,7 +69,7 @@ type QuotedStoredModelCall = RecordTimestamps & ModelCallEvidence & {
   | { status: "rejected" | "denied"; chargedAmount: 0 }
 );
 
-export type StoredModelCall = QuotedStoredModelCall | (RecordTimestamps & ModelCallEvidence & {
+type Accounting = QuotedCall | (RecordTimestamps & {
   context: CallIdentity;
   quote: null;
   denial: ModelSpendDenial;
@@ -78,6 +78,8 @@ export type StoredModelCall = QuotedStoredModelCall | (RecordTimestamps & ModelC
   record: null;
   resolution: null;
 });
+
+export type StoredModelCall = Accounting & ModelCallEvidence;
 
 export interface ModelSpendBudget {
   acceptedAmount: number;
@@ -258,23 +260,35 @@ function evidence(row: Record<string, unknown>): ModelCallEvidence {
   if (durationMs !== null && (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0)) throw new TypeError("Invalid call duration.");
   if (finishedAt !== null) amount(finishedAt);
   if ((durationMs === null) !== (finishedAt === null) || (response !== null && failure !== null)) throw new TypeError("Inconsistent call completion.");
-  const checks = JSON.parse(String(row.validation));
-  if (!checks || typeof checks !== "object" || Array.isArray(checks)) throw new TypeError("Invalid call checks.");
-  for (const [name, value] of Object.entries(checks)) {
-    const checked = check(value as ModelCallCheck);
-    if (name !== checked.name) throw new TypeError("Model check identity changed.");
-  }
-  return { request, response, failure, durationMs, finishedAt: finishedAt as number | null, checks,
+  return { request, response, failure, durationMs, finishedAt: finishedAt as number | null, checks: readChecks(row),
     attributes: attributes(JSON.parse(String(row.application))) };
 }
 
-const readCall = `SELECT call_id, identity, application, model_input, model_output, failure_code, validation, budget_decision,
-  reserved_amount, status, charged_amount, provider_result, reconciliation, format_version, duration_ms, finished_at,
-  created_at, updated_at, (SELECT json_group_array(CASE WHEN typeof(b.budget_key) = 'text' THEN b.budget_key END)
-    FROM model_call_budgets b WHERE b.call_id = model_calls.call_id) AS budget_keys
-  FROM model_calls WHERE call_id = ?`;
+function readChecks(row: Record<string, unknown>): Record<string, ModelCallCheck> {
+  try {
+    const checks = JSON.parse(String(row.validation));
+    if (!checks || typeof checks !== "object" || Array.isArray(checks)) throw new TypeError("Invalid call checks.");
+    for (const [name, value] of Object.entries(checks)) {
+      const checked = check(value as ModelCallCheck);
+      if (name !== checked.name) throw new TypeError("Model check identity changed.");
+    }
+    return checks;
+  } catch (cause) {
+    throw new ModelSpendError("invalid_record", "The stored model checks failed validation.", { cause });
+  }
+}
 
-function storedRecord(row: Record<string, unknown>): StoredModelCall {
+const budgetKeys = `(SELECT json_group_array(CASE WHEN typeof(budget_key) = 'text' THEN budget_key END)
+    FROM (SELECT budget_key FROM model_call_budgets WHERE call_id = model_calls.call_id ORDER BY budget_key))`;
+const accountingFields = `call_id, identity, budget_decision, reserved_amount, status, charged_amount, provider_result,
+  reconciliation, format_version, created_at, updated_at, ${budgetKeys} AS budget_keys`;
+
+type Settlement = {
+  callId: string; identity: string; decision: string; keys: string; reserved: number;
+  status: "accepted" | "unknown"; charged: number | null; result: string;
+};
+
+function readAccounting(row: Record<string, unknown>): Accounting {
   try {
     text(row.call_id);
     if (row.format_version !== 4) throw new TypeError("Unsupported spending record.");
@@ -283,7 +297,7 @@ function storedRecord(row: Record<string, unknown>): StoredModelCall {
     if (offered.denied) {
       if (row.status !== "denied" || row.reserved_amount !== 0 || row.charged_amount !== 0
         || row.provider_result !== null || row.reconciliation !== null) throw new TypeError("Inconsistent spending denial.");
-      return { context, quote: null, denial: offered, status: "denied", chargedAmount: 0, record: null, resolution: null, ...readTimestamps(row), ...evidence(row) };
+      return { context, quote: null, denial: offered, status: "denied", chargedAmount: 0, record: null, resolution: null, ...readTimestamps(row) };
     }
     if (offered.amount !== row.reserved_amount) throw new TypeError("Spending identity changed.");
     const savedRecord = row.provider_result === null ? null : record(JSON.parse(String(row.provider_result)), context);
@@ -297,7 +311,7 @@ function storedRecord(row: Record<string, unknown>): StoredModelCall {
       || ((status === "rejected" || status === "denied") && chargedAmount !== 0)
       || (resolved?.status === "accepted" && chargedAmount !== resolved.amount)) throw new TypeError("Inconsistent spending outcome.");
     return { context, quote: offered, status: expectedStatus, chargedAmount, record: savedRecord, resolution: resolved,
-      ...readTimestamps(row), ...evidence(row) } as StoredModelCall;
+      ...readTimestamps(row) } as Accounting;
   } catch (cause) {
     throw new ModelSpendError("invalid_record", "The stored spending record failed validation.", { cause });
   }
@@ -446,15 +460,14 @@ export class SqliteModelCallStore {
       || types.isAsyncFunction(policy.quote) || types.isAsyncFunction(policy.charge)) {
       throw new ModelSpendError("invalid_request", "Spending requires synchronous quote and charge functions.");
     }
+    // A single handoff, never a collection of outstanding calls. Interleaved checks use the stored record.
+    let settled: Settlement | undefined;
     return {
       admit: (context: ModelCallContext, request?: unknown) => {
+        settled = undefined;
         const call = identity(context);
         const captured = request === undefined ? notRecorded : captureContent(() => request, this.capture);
         return this.transaction(() => {
-          if (this.database.prepare("SELECT 1 FROM model_calls WHERE call_id = ?").get(call.callId)) {
-            this.require(call.callId);
-            throw new ModelSpendError("call_exists", "This call already has a spending decision.");
-          }
           const offered = decision(synchronous(policy.quote(context, request)));
           let details = this.describe ? attributes(synchronous(this.describe(structuredClone(call)))) : {};
           const time = recordTime(this.now);
@@ -477,24 +490,32 @@ export class SqliteModelCallStore {
               break;
             }
           }
-          changed(this.database.prepare(`INSERT INTO model_calls
+          const inserted = this.database.prepare(`INSERT INTO model_calls
             (call_id, identity, budget_decision, reserved_amount, status, charged_amount, format_version, created_at, updated_at, model_input, application)
-            VALUES (?, ?, ?, ?, ?, ?, 4, ?, ?, ?, ?)`)
+            VALUES (?, ?, ?, ?, ?, ?, 4, ?, ?, ?, ?) ON CONFLICT(call_id) DO NOTHING`)
             .run(call.callId, canonicalJson(call), canonicalJson(offered), offered.denied ? 0 : offered.amount,
-              admitted ? "reserved" : "denied", admitted ? null : 0, time, time, canonicalJson(captured), canonicalJson(details)));
+              admitted ? "reserved" : "denied", admitted ? null : 0, time, time, canonicalJson(captured), canonicalJson(details));
+          if (Number(inserted.changes) === 0) {
+            this.require(call.callId);
+            throw new ModelSpendError("call_exists", "This call already has a spending decision.");
+          }
+          changed(inserted);
           changed(this.database.prepare(`INSERT INTO model_call_budgets (call_id, budget_key, created_at, updated_at)
             ${requestedScopes(selected)}
-            SELECT model_calls.call_id, requested.scope, model_calls.created_at, model_calls.updated_at
-            FROM model_calls CROSS JOIN requested WHERE model_calls.call_id = ?`)
-            .run(...selected, call.callId), selected.length);
+            SELECT ?, scope, ?, ? FROM requested`)
+            .run(...selected, call.callId, time, time), selected.length);
           return admitted;
         });
       },
       record: (value: Readonly<ModelCallRecord>, context: ModelCallContext, completion?: ModelCallCompletion<unknown>) => {
         const hasResponse = completion !== undefined && Object.hasOwn(completion, "response");
         const capturedResponse = hasResponse ? captureContent(() => completion.response, this.capture) : null;
-        return this.transaction(() => {
-          const call = identity(context), saved = this.require(call.callId);
+        settled = this.transaction((): Settlement | undefined => {
+          const call = identity(context);
+          const reservation = this.database.prepare(`SELECT ${accountingFields} FROM model_calls WHERE call_id = ? AND status = 'reserved'`)
+            .get(call.callId) as Record<string, unknown> | undefined;
+          const replay = reservation ? undefined : this.require(call.callId);
+          const saved = replay ?? this.verify(reservation!);
           if (canonicalJson(call) !== canonicalJson(saved.context)) throw new ModelSpendError("settlement_conflict", "Accounting changed the reserved call identity.");
           const checked = record(value, call), json = canonicalJson(checked);
           const response = hasResponse ? capturedResponse : checked.status === "responded" ? notRecorded : null;
@@ -503,9 +524,9 @@ export class SqliteModelCallStore {
           if (durationMs !== null && (!Number.isFinite(durationMs) || durationMs < 0)) throw new TypeError("Invalid call duration.");
           if (failure) text(failure.code);
           if ((hasResponse && checked.status !== "responded") || (failure && checked.status === "responded")) throw new TypeError("Completion contradicts the call outcome.");
-          if (saved.record && canonicalJson(saved.record) === json && canonicalJson(saved.response) === canonicalJson(response)
-            && canonicalJson(saved.failure) === canonicalJson(failure) && saved.durationMs === durationMs) return;
-          if (saved.status !== "reserved") throw new ModelSpendError("settlement_conflict", "This call already has a different spending outcome.");
+          if (replay?.record && canonicalJson(replay.record) === json && canonicalJson(replay.response) === canonicalJson(response)
+            && canonicalJson(replay.failure) === canonicalJson(failure) && replay.durationMs === durationMs) return;
+          if (!reservation || saved.status !== "reserved") throw new ModelSpendError("settlement_conflict", "This call already has a different spending outcome.");
           const unused = checked.status === "not_started" && checked.requestId === undefined && failure?.code === dispatchNotStarted;
           let status: StoredModelCall["status"] = "unknown", charged: number | null = null;
           if (checked.status === "responded" && checked.usage) {
@@ -516,33 +537,68 @@ export class SqliteModelCallStore {
             model_output = ?, failure_code = ?, duration_ms = ?, finished_at = ?${unused ? ", reconciliation = ?" : ""} WHERE call_id = ?`)
             .run(status, charged, json, time, response === null ? null : canonicalJson(response), failure?.code ?? null, durationMs,
               completion === undefined ? null : time, ...(unused ? [canonicalJson({ status: "rejected", evidence: dispatchNotStarted })] : []), call.callId));
+          if (checked.status !== "responded" || status === "rejected") return;
+          return { callId: call.callId, identity: String(reservation.identity), decision: String(reservation.budget_decision),
+            keys: String(reservation.budget_keys), reserved: saved.quote.amount, status, charged, result: json };
         });
       },
       check: (callId: string, result: ModelCallCheck, accounting?: ModelCallRecord["accounting"]) => {
-        if (accounting !== "unrecorded") this.recordCheck(callId, result);
+        const receipt = settled?.callId === callId ? settled : undefined;
+        settled = undefined;
+        if (accounting !== "unrecorded") this.writeCheck(callId, result, receipt);
       },
     };
   }
 
   recordCheck(callId: string, result: ModelCallCheck): void {
+    this.writeCheck(callId, result);
+  }
+
+  private writeCheck(callId: string, result: ModelCallCheck, receipt?: Settlement): void {
     const checked = check(result);
+    text(callId);
     this.transaction(() => {
-      const saved = this.require(callId);
+      if (receipt) {
+        const written = this.database.prepare(`UPDATE model_calls SET validation = ?, updated_at = max(updated_at, ?)
+          WHERE call_id = ? AND validation = '{}' AND identity = ? AND provider_result = ? AND format_version = 4
+            AND status = ? AND charged_amount IS ? AND reconciliation IS NULL
+            AND budget_decision = ? AND reserved_amount = ? AND ${budgetKeys} = ?`)
+          .run(canonicalJson({ [checked.name]: checked }), recordTime(this.now), callId, receipt.identity, receipt.result,
+            receipt.status, receipt.charged, receipt.decision, receipt.reserved, receipt.keys);
+        if (Number(written.changes) === 1) return;
+      }
+      const row = this.database.prepare(`SELECT ${accountingFields}, validation FROM model_calls WHERE call_id = ?`)
+        .get(callId) as Record<string, unknown> | undefined;
+      if (!row) throw new ModelSpendError("call_missing", "This model call has no spending reservation.");
+      const saved = this.verify(row);
       if (saved.record?.status !== "responded") throw new ModelSpendError("settlement_conflict", "Validation requires a recorded provider response.");
-      if (Object.hasOwn(saved.checks, checked.name)) {
-        if (canonicalJson(saved.checks[checked.name]) === canonicalJson(checked)) return;
+      if (receipt && (row.provider_result !== receipt.result || row.identity !== receipt.identity
+        || row.budget_decision !== receipt.decision || (row.validation === "{}" && saved.resolution === null))) {
+        throw new ModelSpendError("invalid_record", "The settled response changed or the model check was not saved.");
+      }
+      const checks = readChecks(row);
+      if (Object.hasOwn(checks, checked.name)) {
+        if (canonicalJson(checks[checked.name]) === canonicalJson(checked)) return;
         throw new ModelSpendError("settlement_conflict", "A model check already has a different outcome.");
       }
       changed(this.database.prepare("UPDATE model_calls SET validation = ?, updated_at = ? WHERE call_id = ?")
-        .run(canonicalJson({ ...saved.checks, [checked.name]: checked }), recordTime(this.now, saved.updatedAt), callId));
+        .run(canonicalJson({ ...checks, [checked.name]: checked }), recordTime(this.now, saved.updatedAt), callId));
     });
   }
 
   inspect(callId: string): StoredModelCall | undefined {
     text(callId);
-    const row = this.database.prepare(readCall).get(callId) as Record<string, unknown> | undefined;
+    const row = this.database.prepare(`SELECT ${accountingFields}, application, model_input, model_output, failure_code, validation,
+      duration_ms, finished_at FROM model_calls WHERE call_id = ?`).get(callId) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
-    const saved = storedRecord(row), selected = saved.quote === null ? saved.denial.scopes : scopes(saved.quote).map(value => value.scope);
+    const saved = this.verify(row);
+    try { return { ...saved, ...evidence(row) }; }
+    catch (cause) { throw new ModelSpendError("invalid_record", "The stored call evidence failed validation.", { cause }); }
+  }
+
+  private verify(row: Record<string, unknown>): Accounting {
+    const saved = readAccounting(row), callId = saved.context.callId;
+    const selected = saved.quote === null ? saved.denial.scopes : scopes(saved.quote).map(value => value.scope);
     const indexed: unknown[] = JSON.parse(String(row.budget_keys));
     const keys = new Set(indexed);
     // U+FFFD can come from binding a lone surrogate or decoding damaged text. Count distinct stored matches in SQLite.

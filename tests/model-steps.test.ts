@@ -273,11 +273,12 @@ test("cancellation before entry starts neither a checkpoint nor a provider attem
   assert.equal(steps.inspect(request), undefined);
 });
 
-test("an ignored started marker cannot release context loading or a provider call", async t => {
+test("the exact step identity must be stored before loading context or calling the provider", async t => {
   const { db, steps } = fixture(t);
-  db.exec("CREATE TRIGGER ignore_start BEFORE INSERT ON small_hour_model_steps BEGIN SELECT RAISE(IGNORE); END");
   let loads = 0, calls = 0;
   const model = runtime(choosingProvider(() => { calls++; }), { memory: { load: async () => { loads++; return []; } } });
+  await assert.rejects(steps.run({ ...request, kind: "📷".slice(0, 1) }, model, turn), { code: "contract_conflict" });
+  db.exec("CREATE TRIGGER ignore_start BEFORE INSERT ON small_hour_model_steps BEGIN SELECT RAISE(IGNORE); END");
   await assert.rejects(steps.run(request, model, turn));
   assert.equal(loads, 0); assert.equal(calls, 0);
   assert.equal(steps.inspect(request), undefined);

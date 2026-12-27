@@ -39,15 +39,25 @@ function context(callId: string): ModelCallContext {
 test("quoted budgets share one reservation and charge even with an application scope column", async t => {
   const app = fixture(t), first = app.open(), observer = app.open(); let calls = 0;
   first.db.exec("ALTER TABLE model_calls ADD COLUMN scope TEXT NOT NULL DEFAULT 'app-metadata'");
-  const result = await runtime(first.spend, { name: "fixture", async complete() {
+  const provider = { name: "fixture", async complete() {
     calls++;
     for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).reservedAmount, 10);
     assert.equal(observer.db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
+    first.db.setAuthorizer((op, table, column) =>
+      op === constants.SQLITE_READ && table === "model_calls" && (column === "model_input" || column === "model_output")
+        ? constants.SQLITE_DENY : constants.SQLITE_OK);
     return response;
-  } }).turn(input);
+  } };
+  const result = await new SmallHourRuntime({
+    persona: new StaticPersonaSource("Answer."), memory: new EmptyMemorySource(), provider,
+    modelCalls: first.spend.hooks(policy()),
+    usage: { record() { first.db.exec("PRAGMA reverse_unordered_selects = ON"); } },
+  }).turn(input);
   assert.equal(calls, 1);
   assert.ok(result.modelCalls[0]);
-  assert.deepEqual(observer.spend.inspect(result.modelCalls[0].callId)?.quote, policy().quote(context("unused")));
+  const saved = observer.spend.inspect(result.modelCalls[0].callId);
+  assert.deepEqual(saved?.quote, policy().quote(context("unused")));
+  assert.equal(saved?.checks.output?.verdict, "accepted");
   for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).acceptedAmount, 3);
   assert.equal(observer.spend.inspectBudget("app-metadata").totalAmount, 0);
   assert.equal(observer.db.prepare("SELECT sum(charged_amount) n FROM model_calls").get()?.n, 3);
