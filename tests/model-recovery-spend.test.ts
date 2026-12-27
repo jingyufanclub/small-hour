@@ -60,7 +60,7 @@ test("each spending callback sees the committed progress of its own provider att
   ]);
 });
 
-test("a corrupt progress record during admission prevents dispatch and preserves the committed hold", async t => {
+test("a corrupt progress record blocks dispatch without stranding the admitted call", async t => {
   const f = fixture(t), app = f.open(), writer = f.open();
   const hooks = app.spend.hooks({ quote: () => ({ scope: "budget", limit: 10, amount: 10, pricing: {} }), charge: () => 3 });
   let calls = 0;
@@ -76,7 +76,25 @@ test("a corrupt progress record during admission prevents dispatch and preserves
   await assert.rejects(app.steps.run(request, model, input, { recovery }));
   assert.equal(calls, 0);
   assert.throws(() => app.steps.inspect(request), { code: "invalid_checkpoint" });
-  assert.equal(app.spend.inspectBudget("budget").reservedAmount, 10);
+  assert.equal(app.spend.inspectBudget("budget").totalAmount, 0);
+});
+
+test("a failed pre-dispatch release leaves a visible accounting failure and a reconcilable hold", async t => {
+  const app = fixture(t).open();
+  app.db.exec("CREATE TRIGGER block_release BEFORE UPDATE ON model_calls BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END");
+  let calls = 0;
+  const model = runtime(app.spend, { name: "fixture", async complete() { calls++; return response; } });
+  await assert.rejects(app.steps.run(request, model, input, { recovery, assertActive() {
+    if (app.spend.inspectBudget("budget").reservedAmount) throw new Error("access revoked");
+  } }), { code: "model_call_accounting_failed" });
+  const call = app.steps.inspect(request)!.report.modelCalls[0]!;
+  assert.equal(calls, 0);
+  assert.equal(call.status, "not_started");
+  assert.equal(call.accounting, "unrecorded");
+  assert.equal(app.spend.inspect(call.callId)?.status, "reserved");
+  app.db.exec("DROP TRIGGER block_release");
+  app.spend.reconcile(call.callId, { status: "rejected", evidence: "verified dispatch never started" });
+  assert.equal(app.spend.inspectBudget("budget").totalAmount, 0);
 });
 
 test("a changed turn after settlement cannot receive the original result or a stale failure", async t => {

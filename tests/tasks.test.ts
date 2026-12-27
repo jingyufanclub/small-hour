@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EmptyMemorySource, SmallHourRuntime, StaticPersonaSource, ToolRegistry, type ModelProvider } from "../src/index.js";
-import { SqliteTaskRunner, type TaskContext, type TaskWorkflow } from "../src/durable/sqlite.js";
+import { SqliteModelCallStore, SqliteTaskRunner, type TaskContext, type TaskWorkflow } from "../src/durable/sqlite.js";
 import { workerWorkflow, workerTask } from "./fixtures/task-workflow.js";
 
 const task = { scope: "account:a", id: "job-1", kind: "select-and-save", version: "1", input: { ids: ["item-7", "item-2"] } };
@@ -310,6 +310,42 @@ test("claim takeover during a model call never starts another call or lets the s
   assert.equal(b.runner.inspect(task)?.status, "failed");
   assert.equal((await b.runner.runNext())?.id, "job-2");
   assert.equal(calls, 2);
+});
+
+test("revocation at admission records the unused call and releases its reservation before dispatch", async t => {
+  const f = fixture(t);
+  let calls = 0;
+  const definition = workflow([{ id: "model", kind: "model", prepare: () => ({
+    runtime: new SmallHourRuntime({
+      persona: new StaticPersonaSource("Use supplied facts."), memory: new EmptyMemorySource(),
+      provider: { name: "fixture", async complete() { calls++; throw new Error("unexpected dispatch"); } },
+      modelCalls: spend.hooks({ quote: () => ({ scope: "shared", limit: 10, amount: 10, pricing: {} }), charge: () => 3 }),
+    }), input: { agentId: "a", input: "select", allowedTools: [] },
+  }) }, save()], { authorize: () => app.db.prepare("SELECT allowed FROM permission").get()?.allowed === 1
+    ? { status: "allow" } : { status: "rejected", reason: "permission_revoked" } });
+  const app = f.open([definition]), spend = new SqliteModelCallStore(app.db);
+  spend.initialize();
+  app.db.exec("CREATE TRIGGER revoke AFTER INSERT ON model_calls BEGIN UPDATE permission SET allowed = 0; END");
+  app.runner.enqueue(task, schedule);
+  const result = await app.runner.runNext();
+  assert.equal(result?.status, "rejected");
+  assert.equal(result.reason, "permission_revoked");
+  assert.equal(result.steps[1]?.status, "not_started");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 0);
+  const call = result.steps[0]?.model?.report.modelCalls[0];
+  assert.ok(call);
+  assert.equal(call.status, "not_started");
+  assert.equal(calls, 0);
+  app.close();
+  const reopened = f.open([definition]), saved = new SqliteModelCallStore(reopened.db);
+  const receipt = saved.inspect(call.callId)!;
+  assert.equal(receipt.status, "rejected");
+  assert.equal(receipt.chargedAmount, 0);
+  assert.equal(receipt.record?.status, "not_started");
+  assert.deepEqual(receipt.failure, { code: "dispatch_not_started" });
+  assert.deepEqual(receipt.resolution, { status: "rejected", evidence: "dispatch_not_started" });
+  assert.equal(call.accounting, "recorded");
+  assert.equal(saved.inspectBudget("shared").totalAmount, 0);
 });
 
 test("revoked permission after a model response prevents the next local effect", async t => {

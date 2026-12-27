@@ -1,5 +1,7 @@
 import type { ProviderStop, ProviderStopReason } from "./types.js";
 
+export const dispatchNotStarted = "dispatch_not_started";
+
 const reasons: Record<ProviderStopReason, true> = {
   end_turn: true, tool_use: true, max_tokens: true, stop_sequence: true, refusal: true,
   content_filter: true, context_limit: true, pause: true, unknown: true,

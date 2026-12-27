@@ -69,6 +69,26 @@ test("an exhausted allowance denies the whole quote in either position", () => {
   assert.equal(spend.inspectBudget("free").totalAmount, 0);
 });
 
+test("a status or failure code alone cannot release an uncertain reservation", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const hooks = spend.hooks(policy(limits, 2));
+  for (const attempt of [
+    { status: "not_started", errorCode: "stopped" },
+    { status: "unknown", errorCode: "dispatch_not_started" },
+    { status: "not_started", errorCode: "dispatch_not_started", requestId: "provider-request" },
+  ] as const) {
+    const { errorCode, ...outcome } = attempt;
+    const call = context(attempt.status + "-" + errorCode);
+    assert.ok(hooks.admit(call));
+    hooks.record({ callId: call.callId, provider: call.provider, attempt: 1, hop: 0,
+      ...outcome, accounting: "unrecorded" }, call, { errorCode, durationMs: 1 });
+    assert.equal(spend.inspect(call.callId)?.status, "unknown");
+  }
+  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).unknownAmount, 6);
+});
+
 test("a competing check and a rejected output retain both verdicts and the original charge", async t => {
   const app = fixture(t), writer = app.open(), peer = app.open();
   const review = { name: 'review."1"', verdict: "accepted" as const, issues: [] };

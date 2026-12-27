@@ -1,5 +1,5 @@
 import { types } from "node:util";
-import { readModelCallAdmission, readModelCallStop } from "../model-call-record.js";
+import { dispatchNotStarted, readModelCallAdmission, readModelCallStop } from "../model-call-record.js";
 import type { ModelCallCheck, ModelCallCompletion, ModelCallContext, ModelCallRecord, TokenUsage } from "../types.js";
 import { captureContent, readTraceContext, type TraceContent } from "../tracing.js";
 import { canonicalJson } from "./json.js";
@@ -506,15 +506,16 @@ export class SqliteModelCallStore {
           if (saved.record && canonicalJson(saved.record) === json && canonicalJson(saved.response) === canonicalJson(response)
             && canonicalJson(saved.failure) === canonicalJson(failure) && saved.durationMs === durationMs) return;
           if (saved.status !== "reserved") throw new ModelSpendError("settlement_conflict", "This call already has a different spending outcome.");
+          const unused = checked.status === "not_started" && checked.requestId === undefined && failure?.code === dispatchNotStarted;
           let status: StoredModelCall["status"] = "unknown", charged: number | null = null;
           if (checked.status === "responded" && checked.usage) {
             charged = synchronous(policy.charge(checked.usage, saved.quote.pricing)); amount(charged); status = "accepted";
-          } else if (checked.status === "rejected") { status = "rejected"; charged = 0; }
+          } else if (checked.status === "rejected" || unused) { status = "rejected"; charged = 0; }
           const time = recordTime(this.now, saved.updatedAt);
           changed(this.database.prepare(`UPDATE model_calls SET status = ?, charged_amount = ?, provider_result = ?, updated_at = ?,
-            model_output = ?, failure_code = ?, duration_ms = ?, finished_at = ? WHERE call_id = ?`)
+            model_output = ?, failure_code = ?, duration_ms = ?, finished_at = ?${unused ? ", reconciliation = ?" : ""} WHERE call_id = ?`)
             .run(status, charged, json, time, response === null ? null : canonicalJson(response), failure?.code ?? null, durationMs,
-              completion === undefined ? null : time, call.callId));
+              completion === undefined ? null : time, ...(unused ? [canonicalJson({ status: "rejected", evidence: dispatchNotStarted })] : []), call.callId));
         });
       },
       check: (callId: string, result: ModelCallCheck, accounting?: ModelCallRecord["accounting"]) => {

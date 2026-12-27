@@ -36,12 +36,14 @@ The call row's `status` and `charged_amount` own accounting. The saved provider 
 | `denied` | Zero; no dispatch was authorized. |
 | `reserved` | Estimated cost while dispatch/accounting is unresolved. |
 | `accepted` | Calculated charge from usage and saved pricing, even if output validation failed. |
-| `rejected` | Zero with definite provider-rejection evidence. |
+| `rejected` | Zero with confirmed non-dispatch, provider rejection or verified reconciliation. |
 | `unknown` | Estimated cost until reconciliation. |
 
 Admission commits before dispatch; each retry gets a new call ID. Settlement uses the frozen price quote. `inspectBudget(scope)` reports accepted, reserved, unknown and total amounts. Do not sum overlapping budgets as overall spending.
 
 `ModelSpendPolicy.quote` can return `{ denied: true, scopes, reason, evidence }` without invented pricing. A thrown policy error saves no decision. Scope selection is application-authorized.
+
+If a checkpoint stops dispatch after admission, the runtime calls `record` with `not_started`, no provider request ID and failure code `dispatch_not_started`. The SQLite store records this evidence and a zero-cost `rejected` resolution together. Forward the complete record and completion through wrappers. Manual hook callers must supply this combination only when they know the provider was never invoked. A `not_started` report alone cannot release money.
 
 ## Recovery and retention
 
