@@ -202,7 +202,7 @@ export interface ToolCallRecord {
 }
 
 export interface TurnObserver {
-  singleCall?: { beforeDispatch(): void };
+  singleCall?: { assertActive(): void };
   checkpoint(report: Readonly<TurnReport>): void | Promise<void>;
 }
 

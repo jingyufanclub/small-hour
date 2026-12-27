@@ -2,7 +2,7 @@
 
 Use `SqliteModelStepStore` when your app must remember a model operation across restarts. A completed result can be returned again without another model call or repeated tools. An unfinished operation stays unresolved until your app investigates.
 
-Import the store from `small-hour/durable/sqlite`, supply a synchronous SQLite 3.35+ connection with `RETURNING` support, and call `initialize()`.
+Import the store from `small-hour/durable/sqlite`, supply a synchronous SQLite 3.35+ connection with `RETURNING` support (plus JSON functions for single-call recovery), and call `initialize()`.
 
 ## Run and inspect
 
@@ -19,7 +19,7 @@ Version changing instructions, context sources, provider settings, validators an
 
 The store commits the start before loading context. By default it checkpoints progress through admission, dispatch, response, accounting and tools.
 
-For tool-free [recovery](model-recovery.md) with a runtime limited to one model call per attempt, set `progress: "single-call"` inside `recovery`. The step records one call ID before admission. Dispatch checks the active attempt again. Until completion or failure, its report says `unknown`. Use that ID to verify the [actual charge](spending-records.md) before authorizing recovery. Use this contract only with compatible readers and a new operation identity.
+For tool-free [recovery](model-recovery.md) with a runtime limited to one model call per attempt, set `progress: "single-call"` inside `recovery`. The step records one call ID before admission. Dispatch and settlement check that the same attempt still owns the work. Until completion or failure, its report says `unknown`. Use that ID to verify the [actual charge](spending-records.md) before authorizing recovery. Use this contract only with compatible readers and a new operation identity.
 
 Completion saves the full result, including reply, silence, structured, or rejected status. Replay requires a response record for the final hop. Older records may omit its stop reason. The charge may still need reconciliation. A saved rejection remains a rejection.
 

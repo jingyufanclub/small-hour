@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { turnDeadline, type TurnDeadline } from "./deadline.js";
 import { readInputContent, validateImageMessages } from "./input.js";
 import type { MemorySource } from "./memory/interface.js";
-import { completeModelCall } from "./model-calls.js";
+import { completeModelCall, type CallPhase } from "./model-calls.js";
 import type { PersonaSource } from "./persona/interface.js";
 import { AcceptAllOutput, type OutputPolicy, type OutputPolicyResult } from "./policy/output.js";
 import { defaultRetryPolicy, type RetryPolicy } from "./retry.js";
@@ -156,12 +156,12 @@ export class SmallHourRuntime {
         throw new RuntimeError("model validation evidence could not be saved", "model_call_check_failed", { cause });
       }
     };
-    const checkpoint = async (phase?: "admission" | "dispatch") => {
+    const checkpoint = async (phase?: CallPhase) => {
       if (!observer || (observer.singleCall && !phase)) return;
       updateTrace();
       try {
         await timeout.run(() => {
-          if (observer.singleCall && phase === "dispatch") return observer.singleCall.beforeDispatch();
+          if (observer.singleCall && phase !== "admission") return observer.singleCall.assertActive();
           const progress = structuredClone(report);
           // This is the only intermediate snapshot. It must never imply that dispatch is still safe.
           if (observer.singleCall) progress.modelCalls[0]!.status = "unknown";

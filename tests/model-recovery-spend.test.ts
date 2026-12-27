@@ -35,7 +35,7 @@ function decision(steps: SqliteModelStepStore) {
 
 const single = { ...recovery, progress: "single-call" as const };
 
-test("one call records its ID before spending and only publishes the verified result once", async () => {
+test("a single call checkpoints its ID before spending and reuses the final result", async () => {
   using db = new DatabaseSync(":memory:");
   const spend = new SqliteModelCallStore(db), steps = new SqliteModelStepStore(db);
   spend.initialize(); steps.initialize();
@@ -129,6 +129,7 @@ test("a corrupt progress record blocks dispatch without stranding the admitted c
   const hooks = app.spend.hooks({ quote: () => ({ scope: "budget", limit: 10, amount: 10, pricing: {} }), charge: () => 3 });
   let calls = 0;
   const model = new SmallHourRuntime({
+    maxModelCalls: 1,
     persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
     provider: { name: "fixture", async complete() { calls++; return response; } },
     modelCalls: { ...hooks, admit(context) {
@@ -137,7 +138,7 @@ test("a corrupt progress record blocks dispatch without stranding the admitted c
       return allowed;
     } },
   });
-  await assert.rejects(app.steps.run(request, model, input, { recovery }));
+  await assert.rejects(app.steps.run(request, model, input, { recovery: single }));
   assert.equal(calls, 0);
   assert.throws(() => app.steps.inspect(request), { code: "invalid_checkpoint" });
   assert.equal(app.spend.inspectBudget("budget").totalAmount, 0);
@@ -234,23 +235,25 @@ test("an explicit recovery decision cannot release unknown money to buy another 
   assert.equal(app.spend.inspect(current.report.modelCalls[0].callId)?.status, "denied");
 });
 
-test("a superseded response preserves charge evidence without settling its old reservation", async t => {
-  const app = fixture(t).open(); let release!: () => void, entered!: () => void, calls = 0;
-  const gate = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
-  const old = app.steps.run(request, runtime(app.spend, { name: "fixture", async complete() {
-    calls++; entered(); await gate; return { ...response, requestId: "late-response" };
-  } }), input, { recovery });
-  const oldFailure = assert.rejects(old, { code: "step_changed" }); await started;
-  const oldCall = app.steps.inspect(request)?.report.modelCalls[0];
-  assert.ok(oldCall);
-  assert.equal(app.spend.inspect(oldCall.callId)?.status, "reserved");
-  await app.steps.recover(request, runtime(app.spend, { name: "fixture", async complete() { calls++; return response; } }), input, decision(app.steps));
-  release(); await oldFailure;
-  const state = app.steps.inspect(request)!;
-  assert.equal(state.status, "completed");
-  assert.ok(state.attempts[0]?.report.modelCalls[0]);
-  assert.equal(state.attempts[0].report.modelCalls[0].requestId, "late-response");
-  assert.deepEqual(state.attempts[0].report.modelCalls[0].usage, usage);
-  assert.equal(app.spend.inspect(oldCall.callId)?.status, "reserved");
-  assert.equal(app.spend.inspectBudget("budget").totalAmount, 13); assert.equal(calls, 2);
-});
+for (const mode of [recovery, single]) {
+  test(`a superseded response preserves the held allowance with ${mode === single ? "single-call" : "default"} progress`, async t => {
+    const app = fixture(t).open(); let release!: () => void, entered!: () => void, calls = 0;
+    const gate = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
+    const old = app.steps.run(request, runtime(app.spend, { name: "fixture", async complete() {
+      calls++; entered(); await gate; return { ...response, requestId: "late-response" };
+    } }), input, { recovery: mode });
+    const oldFailure = assert.rejects(old, { code: "step_changed" }); await started;
+    const oldCall = app.steps.inspect(request)?.report.modelCalls[0];
+    assert.ok(oldCall);
+    assert.equal(app.spend.inspect(oldCall.callId)?.status, "reserved");
+    await app.steps.recover(request, runtime(app.spend, { name: "fixture", async complete() { calls++; return response; } }), input, decision(app.steps));
+    release(); await oldFailure;
+    const state = app.steps.inspect(request)!;
+    assert.equal(state.status, "completed");
+    assert.ok(state.attempts[0]?.report.modelCalls[0]);
+    assert.equal(state.attempts[0].report.modelCalls[0].requestId, "late-response");
+    assert.deepEqual(state.attempts[0].report.modelCalls[0].usage, usage);
+    assert.equal(app.spend.inspect(oldCall.callId)?.status, "reserved");
+    assert.equal(app.spend.inspectBudget("budget").totalAmount, 13); assert.equal(calls, 2);
+  });
+}
