@@ -43,11 +43,16 @@ test("quoted budgets share one reservation and charge even with an application s
     calls++;
     for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).reservedAmount, 10);
     assert.equal(observer.db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 1);
+    first.db.setAuthorizer((op, table, column) =>
+      op === constants.SQLITE_READ && table === "model_calls" && (column === "model_input" || column === "model_output")
+        ? constants.SQLITE_DENY : constants.SQLITE_OK);
     return response;
   } }).turn(input);
   assert.equal(calls, 1);
   assert.ok(result.modelCalls[0]);
-  assert.deepEqual(observer.spend.inspect(result.modelCalls[0].callId)?.quote, policy().quote(context("unused")));
+  const saved = observer.spend.inspect(result.modelCalls[0].callId);
+  assert.deepEqual(saved?.quote, policy().quote(context("unused")));
+  assert.equal(saved?.checks.output?.verdict, "accepted");
   for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).acceptedAmount, 3);
   assert.equal(observer.spend.inspectBudget("app-metadata").totalAmount, 0);
   assert.equal(observer.db.prepare("SELECT sum(charged_amount) n FROM model_calls").get()?.n, 3);
