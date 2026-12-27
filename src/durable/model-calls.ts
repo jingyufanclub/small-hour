@@ -544,11 +544,13 @@ export class SqliteModelCallStore {
     const saved = storedRecord(row), selected = saved.quote === null ? saved.denial.scopes : scopes(saved.quote).map(value => value.scope);
     const indexed: unknown[] = JSON.parse(String(row.budget_keys));
     const keys = new Set(indexed);
-    // A driver can decode malformed text as U+FFFD. Verify ambiguous keys against the original bytes.
-    const matches = (scope: string) => scope.includes("\uFFFD")
-      ? !!this.database.prepare("SELECT 1 FROM model_call_budgets WHERE call_id = ? AND budget_key = ?").get(callId, scope)
-      : keys.has(scope);
-    if (indexed.length !== selected.length || !selected.every(matches)) {
+    // U+FFFD can come from binding a lone surrogate or decoding damaged text. Count distinct stored matches in SQLite.
+    const matches = indexed.some(key => typeof key === "string" && key.includes("\uFFFD"))
+      ? (this.database.prepare(`SELECT COUNT(*) AS matched FROM model_call_budgets
+          WHERE call_id = ? AND budget_key IN (${selected.map(() => "?").join(",")})`)
+        .get(callId, ...selected) as { matched: number }).matched === selected.length
+      : selected.every(scope => keys.has(scope));
+    if (indexed.length !== selected.length || !matches) {
       throw new ModelSpendError("invalid_record", "The spending scope index does not match its decision.");
     }
     return saved;

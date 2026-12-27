@@ -164,6 +164,21 @@ test("a damaged membership cannot impersonate a quoted Unicode key during pricin
   assert.equal(prices, 1);
 });
 
+test("a sliced scope settles against its SQLite binding without matching two keys to one membership", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const scope = "scope-\u{1F600}".slice(0, -1);
+  const selected = [{ scope, limit: 10 }, { scope: "second", limit: 10 }];
+  const result = await runtime(spend, { name: "fixture", async complete() { return response; } }, policy(selected)).turn(input);
+  const id = result.modelCalls[0]!.callId;
+  assert.equal(spend.inspectBudget(scope).acceptedAmount, 3);
+  assert.equal(spend.inspect(id)?.checks.output?.verdict, "accepted");
+  const duplicate = policy([selected[0]!, { scope: "scope-\uFFFD", limit: 10 }]).quote(context(id));
+  db.prepare("UPDATE model_calls SET budget_decision = ?").run(JSON.stringify(duplicate));
+  assert.throws(() => spend.inspect(id), { code: "invalid_record" });
+});
+
 test("upgrading keeps earlier charges and unresolved holds on each allowance", () => {
   using db = new DatabaseSync(":memory:");
   const spend = new SqliteModelCallStore(db);
