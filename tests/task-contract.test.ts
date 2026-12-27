@@ -75,12 +75,12 @@ test("a model and a local commit check the live claim without repeatedly fetchin
   const tasks = reads.filter(q => q.includes("small_hour_tasks"));
   const models = reads.filter(q => q.includes("small_hour_model_steps"));
   const writes = sql.filter(q => /^(INSERT|UPDATE|DELETE)/i.test(q));
-  assert.ok(reads.length <= 29, `executed ${reads.length} reads`);
-  assert.ok(tasks.length <= 16, `queried the task ${tasks.length} times`);
+  assert.ok(reads.length <= 25, `executed ${reads.length} reads`);
+  assert.ok(tasks.length <= 15, `queried the task ${tasks.length} times`);
   assert.ok(tasks.filter(q => q.includes("*") || q.includes("_json")).length <= 3);
-  assert.ok(models.length <= 9, `queried the model step ${models.length} times`);
+  assert.ok(models.length <= 6, `queried the model step ${models.length} times`);
   assert.ok(writes.length <= 11, `executed ${writes.length} writes`);
-  assert.ok(sql.length <= 66, `executed ${sql.length} statements`);
+  assert.ok(sql.length <= 60, `executed ${sql.length} statements`);
   assert.equal(db.prepare("SELECT body FROM effects").get()?.body, "Saved answer.");
 });
 

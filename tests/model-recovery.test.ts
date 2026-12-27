@@ -144,6 +144,7 @@ test("attempt limits cannot be reset while unknown calls and costs remain in his
 
 test("a takeover fences the late worker while preserving its response only in archived evidence", async t => {
   const app = fixture(t), other = app.open(); let release!: () => void, entered!: () => void;
+  let archivedAtCallEnd: string | undefined;
   const enteredPromise = new Promise<void>(resolve => { entered = resolve; });
   const gate = new Promise<void>(resolve => { release = resolve; });
   let calls = 0;
@@ -151,7 +152,9 @@ test("a takeover fences the late worker while preserving its response only in ar
     calls++; entered(); await gate; return { ...text("stale output"), requestId: "old-response", usage: {
       model: "fixture", freshInputTokens: 2, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 1,
     } };
-  } }), input, { recovery });
+  } }, { tracing: { sink: { record(event) {
+    if (event.type === "model.finished") archivedAtCallEnd = other.store.inspect(request)?.attempts[0]?.report.modelCalls[0]?.requestId;
+  } } } }), input, { recovery });
   const oldFailure = assert.rejects(old, { code: "step_changed" });
   await enteredPromise;
   const approved = decision(other.store);
@@ -160,6 +163,7 @@ test("a takeover fences the late worker while preserving its response only in ar
   const checkpoint = other.store.inspect(request)!.checkpoint;
   const acceptedReport = other.store.inspect(request)!.report;
   release(); await oldFailure;
+  assert.equal(archivedAtCallEnd, "old-response");
   const state = other.store.inspect(request)!;
   assert.equal(state.status, "completed");
   assert.deepEqual(state.report, acceptedReport);

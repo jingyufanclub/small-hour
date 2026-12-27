@@ -406,15 +406,17 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (step.kind === "local") {
           checkClaim();
           const existing = this.operations.find(request, step.parseResult);
-          if (existing) { results.set(step.id, existing.result); this.renew(claimed); continue; }
-          localAttempt = true;
-          result = this.transaction(() => {
-            assertActive();
-            const saved = this.operations.commit(request, { execute: db => sync(step.execute(db, context())), parseResult: step.parseResult });
-            assertActive();
-            return saved.receipt.result;
-          });
-          localAttempt = false;
+          if (existing) result = existing.result;
+          else {
+            localAttempt = true;
+            result = this.transaction(() => {
+              assertActive();
+              const saved = this.operations.commit(request, { execute: db => sync(step.execute(db, context())), parseResult: step.parseResult });
+              assertActive();
+              return saved.receipt.result;
+            });
+            localAttempt = false;
+          }
         } else {
           const recovering = recovery?.stepId === step.id;
           if (previousModel && !recovering) checkClaim();
@@ -438,7 +440,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           if (saved.result.status === "rejected") return this.finish(claimed, "rejected", "model_output_rejected");
         }
         results.set(step.id, result);
-        this.renew(claimed);
+        if (step !== workflow.steps.at(-1)) this.renew(claimed);
       } catch (error) {
         if (error instanceof TaskError && error.code === "rollback_failed") throw error;
         this.fenced(claimed);
