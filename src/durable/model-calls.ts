@@ -407,7 +407,8 @@ export class SqliteModelCallStore {
               admitted ? "reserved" : "denied", admitted ? null : 0, time, time, canonicalJson(captured), canonicalJson(details)));
           changed(this.database.prepare(`INSERT INTO model_call_budgets (call_id, budget_key, created_at, updated_at)
             ${requestedScopes(selected)}
-            SELECT call_id, scope, created_at, updated_at FROM model_calls CROSS JOIN requested WHERE call_id = ?`)
+            SELECT model_calls.call_id, requested.scope, model_calls.created_at, model_calls.updated_at
+            FROM model_calls CROSS JOIN requested WHERE model_calls.call_id = ?`)
             .run(...selected, call.callId), selected.length);
           return admitted;
         });

@@ -36,8 +36,9 @@ function context(callId: string): ModelCallContext {
   return { ...input, callId, turnId: "turn", provider: "fixture", attempt: 1, hop: 0, maxTokens: 10, signal: new AbortController().signal };
 }
 
-test("a provider sees one committed reservation in every applicable budget and one final charge", async t => {
+test("quoted budgets share one reservation and charge even with an application scope column", async t => {
   const app = fixture(t), first = app.open(), observer = app.open(); let calls = 0;
+  first.db.exec("ALTER TABLE model_calls ADD COLUMN scope TEXT NOT NULL DEFAULT 'app-metadata'");
   const result = await runtime(first.spend, { name: "fixture", async complete() {
     calls++;
     for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).reservedAmount, 10);
@@ -48,6 +49,7 @@ test("a provider sees one committed reservation in every applicable budget and o
   assert.ok(result.modelCalls[0]);
   assert.deepEqual(observer.spend.inspect(result.modelCalls[0].callId)?.quote, policy().quote(context("unused")));
   for (const { scope } of limits) assert.equal(observer.spend.inspectBudget(scope).acceptedAmount, 3);
+  assert.equal(observer.spend.inspectBudget("app-metadata").totalAmount, 0);
   assert.equal(observer.db.prepare("SELECT sum(charged_amount) n FROM model_calls").get()?.n, 3);
 });
 
