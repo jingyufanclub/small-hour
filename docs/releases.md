@@ -14,6 +14,8 @@ Artifacts include JavaScript and TypeScript declarations. Public npm publication
 
 On this source revision, stop writers, back up the whole database and run `SqliteModelCallStore.initialize()` before starting any calls. First setup builds `model_budget_balances` from format 4 calls and memberships. Allow space for one row per key and time for a one-time history read. Reopening skips the build. Start matching writers together.
 
+Use well-formed Unicode budget keys. A split surrogate pair can leave a saved scope and its SQLite key inconsistent, blocking the build.
+
 Keep accounting and membership writes inside the store. Direct edits, pruning or disabling triggers can invalidate totals without being detected on a read. With writers stopped, `initialize({ rebuildBalances: true })` reconstructs balances from intact call and membership records. Inconsistent amounts or scope links can prevent setup. Correct the source records from evidence before retrying. If setup fails, its changes roll back. Follow the [rollback procedure](#rollback-and-older-versions) before resuming on older code.
 
 ## Model-call evidence
