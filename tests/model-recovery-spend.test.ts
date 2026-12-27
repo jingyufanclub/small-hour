@@ -33,6 +33,52 @@ function decision(steps: SqliteModelStepStore) {
     reason: "Authorize another pure model attempt within the remaining budget", evidence: { policy: "pure-model-v1" } };
 }
 
+test("each spending callback sees the committed progress of its own provider attempt", async t => {
+  const f = fixture(t), app = f.open(), observer = f.open();
+  const snapshots: (string | undefined)[][] = [];
+  function observe() {
+    const call = observer.steps.inspect(request)?.report.modelCalls[0];
+    assert.ok(call);
+    snapshots.push([call.callId, call.status, call.accounting, observer.spend.inspect(call.callId)?.status]);
+  }
+  const model = new SmallHourRuntime({
+    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
+    modelCalls: app.spend.hooks({
+      quote() { observe(); return { scope: "budget", limit: 10, amount: 10, pricing: {} }; },
+      charge() { observe(); return 3; },
+    }),
+    provider: { name: "fixture", async complete() { observe(); return response; } },
+    usage: { record: observe },
+  });
+  const completed = await app.steps.run(request, model, input, { recovery });
+  const id = completed.result.modelCalls[0]?.callId;
+  assert.deepEqual(snapshots, [
+    [id, "not_started", "unrecorded", undefined],
+    [id, "unknown", "unrecorded", "reserved"],
+    [id, "responded", "unrecorded", "reserved"],
+    [id, "responded", "recorded", "accepted"],
+  ]);
+});
+
+test("a corrupt progress record during admission prevents dispatch and preserves the committed hold", async t => {
+  const f = fixture(t), app = f.open(), writer = f.open();
+  const hooks = app.spend.hooks({ quote: () => ({ scope: "budget", limit: 10, amount: 10, pricing: {} }), charge: () => 3 });
+  let calls = 0;
+  const model = new SmallHourRuntime({
+    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
+    provider: { name: "fixture", async complete() { calls++; return response; } },
+    modelCalls: { ...hooks, admit(context) {
+      const allowed = hooks.admit(context);
+      writer.db.exec("UPDATE small_hour_model_steps SET report_json = '{}'");
+      return allowed;
+    } },
+  });
+  await assert.rejects(app.steps.run(request, model, input, { recovery }));
+  assert.equal(calls, 0);
+  assert.throws(() => app.steps.inspect(request), { code: "invalid_checkpoint" });
+  assert.equal(app.spend.inspectBudget("budget").reservedAmount, 10);
+});
+
 for (const failure of ["transport", "missing-usage", "settlement-write"] as const) {
   test(`recovery after ${failure} retains the old charge and spends only remaining allowance`, async t => {
     const f = fixture(t), app = f.open(); let calls = 0;

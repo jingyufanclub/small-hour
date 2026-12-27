@@ -498,6 +498,36 @@ test("worker abort rolls back local work before a conflicting permission verdict
   assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 0);
 });
 
+test("a lease renewed between steps can expire after the final checkpoint without repeating either step", async t => {
+  const f = fixture(t); let calls = 0;
+  const definition = workflow([
+    { ...save(), execute(db, context) { f.advance(150); return save().execute(db, context); } },
+    { id: "compose", kind: "model", prepare: () => ({
+      runtime: model({ name: "fixture", async complete() {
+        calls++; f.advance(210);
+        return { content: [{ type: "text", text: "Saved." }], stopReason: "end_turn" };
+      } }),
+      input: { agentId: "app", input: "Compose.", allowedTools: [] },
+    }) },
+  ]);
+  const app = f.open([definition]);
+  app.runner.enqueue(task, schedule);
+  app.db.function("expire", () => { f.advance(250); return 1; });
+  app.db.exec(`CREATE TEMP TRIGGER expire_lease AFTER UPDATE ON small_hour_model_steps
+    WHEN NEW.status = 'completed' BEGIN SELECT expire(); END`);
+  await assert.rejects(app.runner.run(task), { code: "claim_lost" });
+  const interrupted = app.runner.inspect(task)!;
+  assert.equal(interrupted.status, "running");
+  assert.deepEqual(interrupted.steps.map(step => step.status), ["completed", "completed"]);
+  app.close();
+  const replacement = f.open([definition]);
+  const resumed = await replacement.runner.run(task);
+  assert.equal(resumed?.status, "completed");
+  assert.equal(resumed.claim, null);
+  assert.equal(replacement.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
+  assert.equal(calls, 1);
+});
+
 test("a lease expiring during the permission check prevents even entering the local step", async t => {
   const f = fixture(t), execute = t.mock.fn(save().execute);
   const app = f.open([workflow([{ ...save(), execute }], { authorize() {

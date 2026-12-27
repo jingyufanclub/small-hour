@@ -32,7 +32,9 @@ flowchart LR
     Next --> Claim
     Claim -->|claimed| Steps[Authorize and verify the live claim before effects]
     Claim -->|unavailable| Idle[Return undefined]
-    Steps --> Saved[Save progress and return state]
+    Steps -->|More steps| Renew[Renew the lease]
+    Renew --> Steps
+    Steps -->|Finished| Saved[Verify and clear the claim, then return state]
     Steps -->|Opted-in admission refusal| Pause[Pause]
     Pause -->|Application retryModel| Claim
 ```
@@ -45,7 +47,7 @@ Claims consume attempts, including permission deferrals and recovery. [Opted-in 
 
 Completed steps reuse saved results. New steps recheck permission; rejected model output rejects the task. Deferral reserves no ordering.
 
-Leases renew between steps; allow longer than the longest step. There is no heartbeat. Stale workers cannot commit later local steps or finalize work. Remote effects need duplicate protection.
+Leases renew between steps. Allow longer than the longest step because there is no heartbeat. After the last step, the runner verifies the lease and cancellation state before clearing the claim in the same transaction. Stale workers cannot commit later local steps or finalize work. Remote effects need duplicate protection.
 
 ## Inspect, cancel, recover
 
