@@ -69,6 +69,83 @@ test("an exhausted allowance denies the whole quote in either position", () => {
   assert.equal(spend.inspectBudget("free").totalAmount, 0);
 });
 
+test("a status or failure code alone cannot release an uncertain reservation", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const hooks = spend.hooks(policy(limits, 2));
+  for (const attempt of [
+    { status: "not_started", errorCode: "stopped" },
+    { status: "unknown", errorCode: "dispatch_not_started" },
+    { status: "not_started", errorCode: "dispatch_not_started", requestId: "provider-request" },
+  ] as const) {
+    const { errorCode, ...outcome } = attempt;
+    const call = context(attempt.status + "-" + errorCode);
+    assert.ok(hooks.admit(call));
+    hooks.record({ callId: call.callId, provider: call.provider, attempt: 1, hop: 0,
+      ...outcome, accounting: "unrecorded" }, call, { errorCode, durationMs: 1 });
+    assert.equal(spend.inspect(call.callId)?.status, "unknown");
+  }
+  for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).unknownAmount, 6);
+});
+
+test("a competing check and a rejected output retain both verdicts and the original charge", async t => {
+  const app = fixture(t), writer = app.open(), peer = app.open();
+  const review = { name: 'review."1"', verdict: "accepted" as const, issues: [] };
+  const hooks = writer.spend.hooks(policy());
+  const model = new SmallHourRuntime({
+    persona: new StaticPersonaSource("Answer."), memory: new EmptyMemorySource(),
+    provider: { name: "fixture", async complete() { return response; } },
+    modelCalls: { ...hooks, check(id, result, accounting) {
+      assert.equal(peer.spend.inspect(id)?.chargedAmount, 3);
+      peer.spend.recordCheck(id, review);
+      hooks.check(id, result, accounting);
+    } },
+    outputPolicy: { apply: () => ({ accepted: false, output: "", issues: ["unsupported"] }) },
+  });
+  const result = await model.turn(input);
+  assert.ok(result.modelCalls[0]);
+  const id = result.modelCalls[0].callId;
+  writer.close();
+  const saved = peer.spend.inspect(id);
+  assert.deepEqual(saved?.checks, { [review.name]: review, output: { name: "output", verdict: "rejected", issues: ["unsupported"] } });
+  peer.spend.recordCheck(id, review);
+  assert.throws(() => peer.spend.recordCheck(id, { ...review, verdict: "rejected" }), { code: "settlement_conflict" });
+  assert.deepEqual(peer.spend.inspect(id), saved);
+  for (const { scope } of limits) assert.equal(peer.spend.inspectBudget(scope).acceptedAmount, 3);
+});
+
+test("each writer verifies the live call and exact memberships even after successful settlement", t => {
+  const app = fixture(t), { spend, db } = app.open(), peer = app.open();
+  const hooks = spend.hooks(policy()), call = context("quoted");
+  const result = { callId: call.callId, provider: call.provider, attempt: 1, hop: 0,
+    status: "responded" as const, usage, accounting: "unrecorded" as const };
+  const verdict = { name: "output", verdict: "accepted" as const, issues: [] };
+  const change = peer.db.prepare("UPDATE model_call_budgets SET budget_key = ? WHERE budget_key = ?");
+  assert.equal(hooks.admit(call), true);
+  assert.throws(() => spend.recordCheck(call.callId, verdict), { code: "settlement_conflict" });
+  const original = db.prepare("SELECT budget_decision FROM model_calls").get()?.budget_decision;
+  assert.ok(typeof original === "string");
+  const replace = peer.db.prepare("UPDATE model_calls SET budget_decision = ?");
+  replace.run(original.replace('"scope":"app:month"', '"scope":"app:month","scope":"other"'));
+  assert.throws(() => hooks.record(result, call), { code: "invalid_record" });
+  replace.run(original);
+  change.run("swapped", "app:month");
+  assert.throws(() => hooks.admit(call), { code: "invalid_record" });
+  assert.throws(() => hooks.record(result, call), { code: "invalid_record" });
+  change.run("app:month", "swapped");
+  assert.equal(spend.inspect(call.callId)?.status, "reserved");
+  db.close(); db.open(); spend.initialize();
+  hooks.record(result, call);
+  const saved = spend.inspect(call.callId);
+  change.run("swapped", "app:month");
+  assert.throws(() => hooks.check(call.callId, verdict, "recorded"), { code: "invalid_record" });
+  change.run("app:month", "swapped");
+  db.exec("CREATE TRIGGER ignore_check BEFORE UPDATE OF validation ON model_calls BEGIN SELECT RAISE(IGNORE); END");
+  assert.throws(() => hooks.check(call.callId, verdict, "recorded"), { code: "invalid_record" });
+  assert.deepEqual(peer.spend.inspect(call.callId), saved);
+});
+
 test("a later call checks both allowances without totaling the earlier calls", () => {
   using db = new DatabaseSync(":memory:");
   const spend = new SqliteModelCallStore(db);
@@ -83,6 +160,43 @@ test("a later call checks both allowances without totaling the earlier calls", (
   db.setAuthorizer((op, table) =>
     op === constants.SQLITE_READ && table === "model_calls" ? constants.SQLITE_DENY : constants.SQLITE_OK);
   for (const { scope } of limits) assert.equal(spend.inspectBudget(scope).reservedAmount, 6);
+});
+
+test("a damaged membership cannot impersonate a quoted Unicode key during pricing or validation", () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const call = context("unicode"), scope = "scope-\uFFFD";
+  let prices = 0;
+  const hooks = spend.hooks({ ...policy([{ scope, limit: 10 }, { scope: "a\0b", limit: 10 }]), charge() { prices++; return 3; } });
+  assert.ok(hooks.admit(call));
+  const settle = () => hooks.record({ callId: call.callId, provider: call.provider, attempt: 1, hop: 0,
+    status: "responded", usage, accounting: "unrecorded" }, call);
+  const corrupt = () => db.prepare("UPDATE model_call_budgets SET budget_key = 'scope-' || CAST(X'FF' AS TEXT) WHERE budget_key = ?").run(scope);
+  const restore = () => db.prepare("UPDATE model_call_budgets SET budget_key = ? WHERE budget_key = 'scope-' || CAST(X'FF' AS TEXT)").run(scope);
+  corrupt();
+  assert.throws(settle, { code: "invalid_record" });
+  assert.equal(prices, 0);
+  restore(); settle(); corrupt();
+  assert.throws(() => spend.recordCheck(call.callId, { name: "output", verdict: "accepted", issues: [] }), { code: "invalid_record" });
+  restore();
+  assert.deepEqual(spend.inspect(call.callId)?.checks, {});
+  assert.equal(prices, 1);
+});
+
+test("a sliced scope settles against its SQLite binding without matching two keys to one membership", async () => {
+  using db = new DatabaseSync(":memory:");
+  const spend = new SqliteModelCallStore(db);
+  spend.initialize();
+  const scope = "scope-\u{1F600}".slice(0, -1);
+  const selected = [{ scope, limit: 10 }, { scope: "second", limit: 10 }];
+  const result = await runtime(spend, { name: "fixture", async complete() { return response; } }, policy(selected)).turn(input);
+  const id = result.modelCalls[0]!.callId;
+  assert.equal(spend.inspectBudget(scope).acceptedAmount, 3);
+  assert.equal(spend.inspect(id)?.checks.output?.verdict, "accepted");
+  const duplicate = policy([selected[0]!, { scope: "scope-\uFFFD", limit: 10 }]).quote(context(id));
+  db.prepare("UPDATE model_calls SET budget_decision = ?").run(JSON.stringify(duplicate));
+  assert.throws(() => spend.inspect(id), { code: "invalid_record" });
 });
 
 test("upgrading keeps earlier charges and unresolved holds on each allowance", () => {

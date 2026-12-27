@@ -1,5 +1,5 @@
 import { types } from "node:util";
-import { readModelCallAdmission, readModelCallStop } from "../model-call-record.js";
+import { dispatchNotStarted, readModelCallAdmission, readModelCallStop } from "../model-call-record.js";
 import type { ModelCallCheck, ModelCallCompletion, ModelCallContext, ModelCallRecord, TokenUsage } from "../types.js";
 import { captureContent, readTraceContext, type TraceContent } from "../tracing.js";
 import { canonicalJson } from "./json.js";
@@ -268,6 +268,12 @@ function evidence(row: Record<string, unknown>): ModelCallEvidence {
     attributes: attributes(JSON.parse(String(row.application))) };
 }
 
+const readCall = `SELECT call_id, identity, application, model_input, model_output, failure_code, validation, budget_decision,
+  reserved_amount, status, charged_amount, provider_result, reconciliation, format_version, duration_ms, finished_at,
+  created_at, updated_at, (SELECT json_group_array(CASE WHEN typeof(b.budget_key) = 'text' THEN b.budget_key END)
+    FROM model_call_budgets b WHERE b.call_id = model_calls.call_id) AS budget_keys
+  FROM model_calls WHERE call_id = ?`;
+
 function storedRecord(row: Record<string, unknown>): StoredModelCall {
   try {
     text(row.call_id);
@@ -445,7 +451,10 @@ export class SqliteModelCallStore {
         const call = identity(context);
         const captured = request === undefined ? notRecorded : captureContent(() => request, this.capture);
         return this.transaction(() => {
-          if (this.inspect(call.callId)) throw new ModelSpendError("call_exists", "This call already has a spending decision.");
+          if (this.database.prepare("SELECT 1 FROM model_calls WHERE call_id = ?").get(call.callId)) {
+            this.require(call.callId);
+            throw new ModelSpendError("call_exists", "This call already has a spending decision.");
+          }
           const offered = decision(synchronous(policy.quote(context, request)));
           let details = this.describe ? attributes(synchronous(this.describe(structuredClone(call)))) : {};
           const time = recordTime(this.now);
@@ -497,15 +506,16 @@ export class SqliteModelCallStore {
           if (saved.record && canonicalJson(saved.record) === json && canonicalJson(saved.response) === canonicalJson(response)
             && canonicalJson(saved.failure) === canonicalJson(failure) && saved.durationMs === durationMs) return;
           if (saved.status !== "reserved") throw new ModelSpendError("settlement_conflict", "This call already has a different spending outcome.");
+          const unused = checked.status === "not_started" && checked.requestId === undefined && failure?.code === dispatchNotStarted;
           let status: StoredModelCall["status"] = "unknown", charged: number | null = null;
           if (checked.status === "responded" && checked.usage) {
             charged = synchronous(policy.charge(checked.usage, saved.quote.pricing)); amount(charged); status = "accepted";
-          } else if (checked.status === "rejected") { status = "rejected"; charged = 0; }
+          } else if (checked.status === "rejected" || unused) { status = "rejected"; charged = 0; }
           const time = recordTime(this.now, saved.updatedAt);
           changed(this.database.prepare(`UPDATE model_calls SET status = ?, charged_amount = ?, provider_result = ?, updated_at = ?,
-            model_output = ?, failure_code = ?, duration_ms = ?, finished_at = ? WHERE call_id = ?`)
+            model_output = ?, failure_code = ?, duration_ms = ?, finished_at = ?${unused ? ", reconciliation = ?" : ""} WHERE call_id = ?`)
             .run(status, charged, json, time, response === null ? null : canonicalJson(response), failure?.code ?? null, durationMs,
-              completion === undefined ? null : time, call.callId));
+              completion === undefined ? null : time, ...(unused ? [canonicalJson({ status: "rejected", evidence: dispatchNotStarted })] : []), call.callId));
         });
       },
       check: (callId: string, result: ModelCallCheck, accounting?: ModelCallRecord["accounting"]) => {
@@ -530,13 +540,18 @@ export class SqliteModelCallStore {
 
   inspect(callId: string): StoredModelCall | undefined {
     text(callId);
-    const row = this.database.prepare("SELECT * FROM model_calls WHERE call_id = ?").get(callId) as Record<string, unknown> | undefined;
+    const row = this.database.prepare(readCall).get(callId) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
     const saved = storedRecord(row), selected = saved.quote === null ? saved.denial.scopes : scopes(saved.quote).map(value => value.scope);
-    const indexed = this.database.prepare(`SELECT COUNT(*) AS total,
-      COALESCE(SUM(CASE WHEN budget_key IN (${selected.map(() => "?").join(",")}) THEN 1 ELSE 0 END), 0) AS matched
-      FROM model_call_budgets WHERE call_id = ?`).get(...selected, callId) as { total: number; matched: number };
-    if (indexed.total !== selected.length || indexed.matched !== selected.length) {
+    const indexed: unknown[] = JSON.parse(String(row.budget_keys));
+    const keys = new Set(indexed);
+    // U+FFFD can come from binding a lone surrogate or decoding damaged text. Count distinct stored matches in SQLite.
+    const matches = indexed.some(key => typeof key === "string" && key.includes("\uFFFD"))
+      ? (this.database.prepare(`SELECT COUNT(*) AS matched FROM model_call_budgets
+          WHERE call_id = ? AND budget_key IN (${selected.map(() => "?").join(",")})`)
+        .get(callId, ...selected) as { matched: number }).matched === selected.length
+      : selected.every(scope => keys.has(scope));
+    if (indexed.length !== selected.length || !matches) {
       throw new ModelSpendError("invalid_record", "The spending scope index does not match its decision.");
     }
     return saved;

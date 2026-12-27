@@ -40,7 +40,7 @@ For eligible tool-free work, see [explicit recovery](model-recovery.md). A faile
 
 Start, progress, completion, and failure use independent short transactions. An outer transaction prevents execution; no transaction stays open while awaiting the model. Concurrent starts serialize; only the record's creator runs new work. Storage errors propagate.
 
-On the first attempt, each progress write checks the previous record in the same SQLite statement. Recovery reads current attempt history so late reports can update their own archived evidence without replacing active work.
+On the first attempt, progress, completion and failure writes check the previous record in the same SQLite statement, preventing a stale result from replacing a changed turn. Recovery reads current attempt history so late reports can update their own archived evidence without replacing active work.
 
 Optional `{ assertActive() }` on `run` checks entry, progress, and final acceptance. Completed replay skips this guard. [Tasks](tasks.md) use it for claims and cancellation.
 

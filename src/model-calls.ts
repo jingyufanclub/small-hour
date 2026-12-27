@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { TurnDeadline } from "./deadline.js";
-import { readModelCallStop } from "./model-call-record.js";
+import { dispatchNotStarted, readModelCallStop } from "./model-call-record.js";
 import { withRetry, type RetryPolicy } from "./retry.js";
 import type { TurnTrace } from "./tracing.js";
 import { RuntimeError, type ModelCallContext, type ModelCallHooks, type ModelCallRecord,
@@ -42,8 +42,8 @@ export async function completeModelCall(
         const callIndex = report.modelCalls.length;
         report.modelCalls.push(call);
         await options.checkpoint?.();
+        let admitted: boolean | undefined;
         if (options.hooks?.admit) {
-          let admitted: boolean;
           try {
             const { signal: _, trace: __, ...body } = request;
             admitted = await deadline.run(() => options.hooks!.admit!(callContext, body));
@@ -75,14 +75,13 @@ export async function completeModelCall(
         };
 
         let response: ProviderResponse;
-        if (options.checkpoint) {
-          call.status = "unknown";
-          try { await options.checkpoint(); }
-          finally { call.status = "not_started"; }
-        }
         try {
-          response = await deadline.run(() => {
+          if (options.checkpoint) {
             call.status = "unknown";
+            try { await options.checkpoint(); }
+            finally { call.status = "not_started"; }
+          }
+          response = await deadline.run(() => {
             if (span && trace) {
               trace.emit(span, { type: "model.request", format: "runtime" }, () => {
                 const { signal: _, trace: __, ...body } = request;
@@ -91,10 +90,18 @@ export async function completeModelCall(
               deadline.check();
             }
             const observer = span && trace?.provider(span);
+            call.status = "unknown";
             return provider.complete(observer ? { ...request, trace: observer } : request);
           });
         } catch (error) {
           deadline.check();
+          if (call.status === "not_started") {
+            if (admitted && options.hooks?.record) {
+              await record({ errorCode: dispatchNotStarted, durationMs: Math.max(0, performance.now() - startedAt) });
+              if (call.accounting === "unrecorded") throw new RuntimeError("unused reservation remains unsettled", "model_call_accounting_failed", { cause: error });
+            }
+            throw error;
+          }
           const info = provider.failureInfo?.(error);
           call.status = info?.status ?? "unknown";
           if (info?.requestId !== undefined) call.requestId = info.requestId;

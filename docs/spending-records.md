@@ -17,6 +17,8 @@ Enable content with `{ content: { maxBytes } }` on the store. The default saves 
 
 The runtime supplies complete normalized instructions, selected memory, conversation, tools and schema before dispatch. The provider response and charge commit together. Runtime structured-output and final-output checks are saved automatically. Application checks can call `recordCheck(callId, { name, verdict, issues })`; names identify immutable checks. Identical repeats are safe; changed verdicts need a new check identity. A check requires a recorded response.
 
+Settlement and validation each read the call and its budget memberships together in a new transaction. A failed validation write leaves the settled provider evidence and charge intact.
+
 A saved response is not proof of valid gameplay, permission or delivery. Recovery checkpoints and application records retain their respective accepted results. Obtain call IDs from execution reports or database queries; agent/turn and trace lookups are indexed. Shared trace identity does not group independent work into one transaction.
 
 ## Identity and storage names
@@ -34,12 +36,14 @@ The call row's `status` and `charged_amount` own accounting. The saved provider 
 | `denied` | Zero; no dispatch was authorized. |
 | `reserved` | Estimated cost while dispatch/accounting is unresolved. |
 | `accepted` | Calculated charge from usage and saved pricing, even if output validation failed. |
-| `rejected` | Zero with definite provider-rejection evidence. |
+| `rejected` | Zero with confirmed non-dispatch, provider rejection or verified reconciliation. |
 | `unknown` | Estimated cost until reconciliation. |
 
 Admission commits before dispatch; each retry gets a new call ID. Settlement uses the frozen price quote. `inspectBudget(scope)` reports accepted, reserved, unknown and total amounts. Do not sum overlapping budgets as overall spending.
 
 `ModelSpendPolicy.quote` can return `{ denied: true, scopes, reason, evidence }` without invented pricing. A thrown policy error saves no decision. Scope selection is application-authorized.
+
+If a checkpoint stops dispatch after admission, the runtime calls `record` with `not_started`, no provider request ID and failure code `dispatch_not_started`. The SQLite store records this evidence and a zero-cost `rejected` resolution together. Forward the complete record and completion through wrappers. Manual hook callers must supply this combination only when they know the provider was never invoked. A `not_started` report alone cannot release money.
 
 ## Recovery and retention
 
