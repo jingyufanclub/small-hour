@@ -60,6 +60,7 @@ function checkedRequest(request: OperationRequest) {
 type CheckedRequest = ReturnType<typeof checkedRequest>;
 type AnyInput = TurnInput | StructuredTurnInput<unknown>;
 type ActiveStep = Pick<ModelStepState, "attemptId" | "report" | "status" | "recovery" | "createdAt" | "updatedAt">;
+type LoadedStep = { state: ModelStepState; turnJson: string; storedTurn: string; reportJson: string; archived: ArchivedAttempt[] };
 type FirstAttempt = { turnJson: string; reportJson: string; updatedAt: number };
 type StepWrite =
   | { status: "started" }
@@ -172,9 +173,9 @@ function validatePreserved(parse: (value: unknown) => unknown, value: unknown): 
   if (canonicalJson(parsed) !== canonicalJson(value)) throw new TypeError("Validation changed the saved value");
 }
 
-function validateResult(json: string, input: AnyInput, code: "invalid_result" | "invalid_checkpoint"): SavedTurn {
+function validateResult(saved: SavedTurn | string, input: AnyInput, code: "invalid_result" | "invalid_checkpoint"): SavedTurn {
   try {
-    const result = readResult(JSON.parse(json));
+    const result = typeof saved === "string" ? readResult(JSON.parse(saved)) : saved;
     if (result.status === "structured") {
       if (!input.structuredOutput) throw new TypeError("Unexpected structured result");
       validatePreserved(input.structuredOutput.parse, result.value);
@@ -208,11 +209,19 @@ function callCount(attempts: readonly { report: TurnReport }[], recovery: ModelR
   return attempts.reduce((count, attempt) => count + attempt.report.modelCalls.filter(call =>
     recovery.admissionDenials !== "pause" || call.admission !== "denied").length, 0);
 }
-function recoveryReport(value: unknown, agentId: string, turnId: string): TurnReport {
-  const report = readReport(value);
+function recoveryReport(report: TurnReport, agentId: string, turnId: string): TurnReport {
   if (report.agentId !== agentId || report.turnId !== turnId || report.choice !== undefined
     || report.toolCalls.some(call => call.status !== "not_started")) throw new TypeError("Recovery report contains incompatible work");
   return report;
+}
+function distinctCalls(attempts: readonly { report: TurnReport }[]): void {
+  const ids = new Set<string>();
+  for (const { report } of attempts) {
+    for (const { callId } of report.modelCalls) {
+      if (ids.has(callId)) throw new ModelStepError("invalid_checkpoint", "Repeated model call identity.");
+      ids.add(callId);
+    }
+  }
 }
 function preservedReport(previous: TurnReport, next: TurnReport): TurnReport {
   const merged = structuredClone(next);
@@ -337,7 +346,7 @@ export class SqliteModelStepStore {
   private replay(state: ModelStepState, input: AnyInput): ModelStepResult<SavedTurn> {
     if (state.status !== "completed") throw new ModelStepError("step_unresolved",
       "This model step has no completed checkpoint; the application must reconcile it before starting new work.", { state });
-    return { attemptId: state.attemptId, replayed: true, result: validateResult(resultJson(state.result), input, "invalid_checkpoint"),
+    return { attemptId: state.attemptId, replayed: true, result: validateResult(state.result, input, "invalid_checkpoint"),
       createdAt: state.createdAt, updatedAt: state.updatedAt };
   }
 
@@ -408,52 +417,56 @@ export class SqliteModelStepStore {
     }
   }
 
-  private saveLateReport(request: CheckedRequest, attemptId: string, incoming: TurnReport, state: ActiveStep, archived: ArchivedAttempt[]) {
+  private saveLateReport(request: CheckedRequest, attemptId: string, incoming: TurnReport,
+    { state, archived, reportJson }: LoadedStep) {
     const attempt = archived.find(item => item.attemptId === attemptId);
     if (!attempt) return;
     recoveryReport(incoming, state.report.agentId, state.report.turnId);
     attempt.report = preservedReport(attempt.report, incoming);
+    distinctCalls(state.attempts);
     const encoded = canonicalJson({ report: state.report, attempts: archived });
+    if (encoded === reportJson) return;
     const changed = this.database.prepare(`UPDATE small_hour_model_steps
-      SET updated_at = CASE WHEN report_json <> ? THEN ? ELSE updated_at END, report_json = ?
+      SET updated_at = ?, report_json = ?
       WHERE scope = ? AND id = ? AND attempt_id = ?`)
-      .run(encoded, recordTime(this.now, state.updatedAt), encoded, request.scope, request.id, state.attemptId);
+      .run(recordTime(this.now, state.updatedAt), encoded, request.scope, request.id, state.attemptId);
     if (Number(changed.changes) !== 1) throw new ModelStepError("step_changed", "The superseded attempt's evidence could not be saved.");
   }
 
   private update(request: CheckedRequest, active: ActiveStep, report: TurnReport, write: StepWrite, previous?: FirstAttempt) {
     const { attemptId } = active, { status } = write;
     const result = status === "completed" ? write.result : null, errorCode = status === "failed" ? write.errorCode : null;
-    const value = reportValue(report);
-    const snapshot = canonicalJson(active.recovery ? { report: value, attempts: [] } : value);
-    const parsed = JSON.parse(snapshot);
-    const incoming = readReport(active.recovery ? parsed.report : parsed);
+    const incoming = reportValue(report);
+    if (status !== "completed") readReport(incoming);
     const outcome = this.transaction(() => {
       // A recovered attempt must read live history because late workers can update their archived evidence.
-      const row = previous ? undefined : this.row(request) as Record<string, unknown>;
-      const { state, archived } = previous ? { state: active, archived: [] } : this.load(request, row);
-      if (state.attemptId !== attemptId) {
-        this.saveLateReport(request, attemptId, incoming, state, archived);
+      const saved = previous ? undefined : this.load(request, this.row(request));
+      if (saved && saved.state.attemptId !== attemptId) {
+        this.saveLateReport(request, attemptId, incoming, saved);
         return "changed";
       }
+      const state = saved?.state ?? active, archived = saved?.archived ?? [];
       if (state.recovery) recoveryReport(incoming, state.report.agentId, state.report.turnId);
       if (state.status !== "started") return "changed";
       if (incoming.agentId !== state.report.agentId || incoming.turnId !== state.report.turnId) throw new TypeError("Attempt identity changed");
-      const encoded = archived.length ? canonicalJson({ report: incoming, attempts: archived }) : snapshot;
+      if (archived.length) distinctCalls([...archived, { report: incoming }]);
+      const encoded = canonicalJson(state.recovery ? { report: incoming, attempts: archived } : incoming);
       if (status === "completed") write.assertActive();
       const priorTime = previous?.updatedAt ?? state.updatedAt;
       const updatedAt = recordTime(this.now, priorTime);
-      const unchanged = status === "started" && encoded === (previous?.reportJson ?? row?.report_json);
+      const unchanged = status === "started" && encoded === (previous?.reportJson ?? saved?.reportJson);
       const match = activeAttempt(request, active, previous);
-      const changed = this.database.prepare(`UPDATE small_hour_model_steps
-        SET updated_at = ?, status = ?, report_json = ?, result_json = ?, error_code = ?
-        WHERE ${match.where}`)
-        .run(unchanged ? priorTime : updatedAt, status, encoded, result, errorCode, ...match.values);
-      if (Number(changed.changes) !== 1) {
+      const matched = unchanged
+        ? this.database.prepare(`SELECT 1 FROM small_hour_model_steps WHERE ${match.where}`).get(...match.values)
+        : Number(this.database.prepare(`UPDATE small_hour_model_steps
+          SET updated_at = ?, status = ?, report_json = ?, result_json = ?, error_code = ?
+          WHERE ${match.where}`)
+          .run(updatedAt, status, encoded, result, errorCode, ...match.values).changes) === 1;
+      if (!matched) {
         if (previous) {
           const latest = this.load(request, this.row(request));
           if (latest.state.attemptId !== attemptId) {
-            this.saveLateReport(request, attemptId, incoming, latest.state, latest.archived);
+            this.saveLateReport(request, attemptId, incoming, latest);
             return "changed";
           }
         }
@@ -461,14 +474,11 @@ export class SqliteModelStepStore {
       }
       const limit = status === "started" && state.recovery
         && callCount([...archived, { report: incoming }], state.recovery) > state.recovery.maxModelCalls;
-      if (status === "completed" && row) {
-        this.load(request, { ...row, status, report_json: encoded, result_json: result, error_code: errorCode, updated_at: updatedAt });
-      }
-      return { createdAt: state.createdAt, limit, updatedAt, unchanged, turnJson: previous?.turnJson ?? String(row!.turn_json) };
+      return { createdAt: state.createdAt, limit, updatedAt, unchanged, encoded, turnJson: previous?.turnJson ?? saved!.storedTurn };
     });
     if (outcome === "changed") throw new ModelStepError("step_changed", "The model step is no longer the active attempt.");
     if (previous && !outcome.unchanged) {
-      previous.reportJson = snapshot;
+      previous.reportJson = outcome.encoded;
       previous.updatedAt = outcome.updatedAt;
     }
     if (outcome.limit) throw new ModelStepError("recovery_limit", "The model step has exhausted its cumulative call allowance.");
@@ -479,7 +489,7 @@ export class SqliteModelStepStore {
     return this.database.prepare("SELECT * FROM small_hour_model_steps WHERE scope = ? AND id = ?").get(request.scope, request.id);
   }
 
-  private load(request: CheckedRequest, value: unknown): { state: ModelStepState; turnJson: string; archived: ArchivedAttempt[] } {
+  private load(request: CheckedRequest, value: unknown): LoadedStep {
     if (!value || typeof value !== "object") throw new ModelStepError("invalid_checkpoint", "The model step record is unavailable.");
     const row = value as Record<string, unknown>;
     // Recovery checkpoints bind the payload format independently of timestamp storage.
@@ -509,13 +519,13 @@ export class SqliteModelStepStore {
         for (const value of envelope.attempts) {
           const attempt = object(value); exact(attempt, ["attemptId", "report", "status", "errorCode", "recovery"]);
           nonempty(attempt.attemptId);
-          const base = { attemptId: attempt.attemptId, report: recoveryReport(attempt.report, turn.agentId, turnId), recovery: readModelStepRecoveryDecision(attempt.recovery) };
+          const base = { attemptId: attempt.attemptId, report: recoveryReport(readReport(attempt.report), turn.agentId, turnId), recovery: readModelStepRecoveryDecision(attempt.recovery) };
           if (attempt.status === "failed") { nonempty(attempt.errorCode); archived.push({ ...base, status: "failed", errorCode: attempt.errorCode }); }
           else if (attempt.status === "superseded" && attempt.errorCode === undefined) archived.push({ ...base, status: "superseded" });
           else throw new TypeError("Invalid archived attempt");
         }
         if (attemptCount(archived, recovery) >= recovery.maxAttempts) throw new TypeError("Invalid attempt history");
-        report = recoveryReport(envelope.report, turn.agentId, turnId);
+        report = recoveryReport(readReport(envelope.report), turn.agentId, turnId);
       } else {
         report = readReport(storedReport);
         turnId = typeof turn.turnId === "string" ? turn.turnId : row.attempt_id;
@@ -534,22 +544,16 @@ export class SqliteModelStepStore {
         else if (row.status === "failed") { nonempty(row.error_code); current = { attemptId: row.attempt_id, report, status: "failed", errorCode: row.error_code }; }
         else throw new TypeError("Invalid step state");
       }
-      const attempts = [...archived, current], attemptIds = new Set<string>(), callIds = new Set<string>();
-      for (const attempt of attempts) {
-        if (attemptIds.has(attempt.attemptId)) throw new TypeError("Repeated model attempt identity");
-        attemptIds.add(attempt.attemptId);
-        for (const call of attempt.report.modelCalls) {
-          if (callIds.has(call.callId)) throw new TypeError("Repeated model call identity");
-          callIds.add(call.callId);
-        }
-      }
+      const attempts = [...archived, current];
+      if (new Set(attempts.map(attempt => attempt.attemptId)).size !== attempts.length) throw new TypeError("Repeated model attempt identity");
+      if (archived.length) distinctCalls(attempts);
       const checkpoint = "sha256:" + createHash("sha256").update(canonicalJson({ scope: request.scope, id: request.id,
         kind: row.kind, version: row.version, input: JSON.parse(request.inputJson), turn: storedTurn,
         format, attempt: current, archived, result: result ?? null })).digest("hex");
       const base = { attemptId: row.attempt_id, report, checkpoint, attempts, ...readTimestamps(row), ...(recovery ? { recovery } : {}) };
       const state: ModelStepState = current.status === "completed" ? { ...base, status: "completed", result: result! }
         : current.status === "failed" ? { ...base, status: "failed", errorCode: current.errorCode } : { ...base, status: "started" };
-      return { state, turnJson: canonicalJson(turn), archived };
+      return { state, turnJson: canonicalJson(turn), storedTurn: row.turn_json, reportJson: row.report_json, archived };
     } catch (cause) {
       throw new ModelStepError("invalid_checkpoint", "The saved model step failed validation.", { cause });
     }

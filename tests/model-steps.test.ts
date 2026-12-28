@@ -411,3 +411,19 @@ for (const stage of ["before-provider", "in-provider", "after-provider", "after-
     assert.equal(app.db.prepare("SELECT count(*) n FROM provider_calls").get()?.n, stage === "before-provider" ? 0 : 1);
   });
 }
+
+test("a transport retry keeps both call IDs without rewriting unchanged progress", async t => {
+  const { db, steps } = fixture(t);
+  let repeats = 0, calls = 0;
+  db.function("repeat_progress", () => ++repeats);
+  db.exec(`CREATE TEMP TRIGGER watch_progress AFTER UPDATE ON small_hour_model_steps
+    WHEN NEW.status = 'started' AND OLD.report_json = NEW.report_json
+    BEGIN SELECT repeat_progress(); END`);
+  const provider = choosingProvider(() => { if (++calls === 1) throw new Error("response lost"); });
+  const model = runtime({ ...provider, isRetryable: () => true }, { retry: { attempts: 2, delayMs: () => 0 } });
+  await steps.run(request, model, turn);
+  const saved = steps.inspect(request)!.report.modelCalls;
+  assert.deepEqual(saved.map(call => call.status), ["unknown", "responded"]);
+  assert.notEqual(saved[0]!.callId, saved[1]!.callId);
+  assert.equal(repeats, 0);
+});
