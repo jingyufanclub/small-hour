@@ -35,8 +35,8 @@ export interface ModelStepResult<Result> extends RecordTimestamps {
   replayed: boolean;
   result: Result;
 }
-export interface ModelStepGuard { assertActive(): void }
-export interface ModelStepOptions { assertActive?(): void; recovery?: ModelRecoveryContract }
+export interface ModelStepGuard { assertActive(phase?: "progress"): void }
+export interface ModelStepOptions extends Partial<ModelStepGuard> { recovery?: ModelRecoveryContract }
 export class ModelStepError extends Error {
   constructor(readonly code: "invalid_request" | "contract_conflict" | "step_unresolved" | "invalid_checkpoint" | "invalid_result" | "step_changed"
     | "recovery_not_allowed" | "recovery_limit" | "stale_checkpoint",
@@ -114,13 +114,13 @@ function toolFree(input: AnyInput): void {
   if (input.choice !== undefined || (!input.structuredOutput && (!Array.isArray(input.allowedTools) || input.allowedTools.length !== 0))
     || (input.structuredOutput && input.allowedTools !== undefined)) throw new TypeError("Recovery requires a tool-free turn without a choice");
 }
-function activeGuard(options?: ModelStepOptions): () => void {
+function activeGuard(options?: ModelStepOptions): ModelStepGuard["assertActive"] {
   const guard = options?.assertActive;
   if (guard !== undefined && (typeof guard !== "function" || types.isAsyncFunction(guard))) {
     throw new ModelStepError("invalid_request", "Model-step guards must be synchronous.");
   }
-  return () => {
-    const value: unknown = guard?.call(options);
+  return phase => {
+    const value: unknown = guard?.call(options, phase);
     if (value && (typeof value === "object" || typeof value === "function") && "then" in value && typeof value.then === "function") {
       if (types.isPromise(value)) void value.catch(() => {});
       throw new ModelStepError("invalid_request", "Model-step guards must be synchronous.");
@@ -301,7 +301,7 @@ export class SqliteModelStepStore {
         return { state: saved.state };
       }
       if (Number(inserted.changes) !== 1) throw new ModelStepError("step_changed", "The started model step was not recorded.");
-      assertActive();
+      assertActive("progress");
       return { state: { attemptId, report, status: "started" as const, createdAt, updatedAt: createdAt, ...(recovery && { recovery }) },
         previous: { turnJson: storedTurn, reportJson: storedReport, updatedAt: createdAt } };
     });
@@ -326,7 +326,7 @@ export class SqliteModelStepStore {
         || callCount(state.attempts, state.recovery) >= state.recovery.maxModelCalls) {
         throw new ModelStepError("recovery_limit", "The model step has exhausted its recovery allowance.", { state });
       }
-      assertActive();
+      assertActive("progress");
       const archived: ArchivedAttempt = state.status === "failed"
         ? { attemptId: state.attemptId, status: "failed", errorCode: state.errorCode, report: state.report, recovery: approved }
         : { attemptId: state.attemptId, status: "superseded", report: state.report, recovery: approved };
@@ -351,20 +351,20 @@ export class SqliteModelStepStore {
   }
 
   private async execute(checked: CheckedRequest, runtime: SmallHourRuntime, selected: AnyInput, state: ActiveStep,
-    assertActive: () => void, previous?: FirstAttempt): Promise<ModelStepResult<SavedTurn>> {
+    assertActive: ModelStepGuard["assertActive"], previous?: FirstAttempt): Promise<ModelStepResult<SavedTurn>> {
     let lastReport = state.report;
     try {
-      assertActive();
+      assertActive("progress");
       const invoke = { ...selected, turnId: state.report.turnId };
       const single = state.recovery?.progress === "single-call";
       let current: (() => unknown) | undefined;
-      const checkAttempt = () => {
+      const checkAttempt = (phase?: "progress") => {
         if (!current?.()) throw new ModelStepError("step_changed", "The model step is no longer the active attempt.");
-        assertActive();
+        assertActive(phase);
       };
       const observer = {
         ...(single && { singleCall: { assertActive: checkAttempt } }),
-        checkpoint: (report: TurnReport) => {
+        checkpoint: (report: TurnReport, phase?: "progress") => {
           lastReport = report;
           const saved = this.update(checked, state, report, { status: "started" }, previous);
           if (single) {
@@ -378,7 +378,7 @@ export class SqliteModelStepStore {
             const query = this.database.prepare(`SELECT 1 FROM small_hour_model_steps WHERE ${match.where}`);
             current = () => query.get(...match.values);
           }
-          assertActive();
+          assertActive(phase);
         },
       };
       const result = invoke.structuredOutput

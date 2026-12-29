@@ -156,16 +156,17 @@ export class SmallHourRuntime {
         throw new RuntimeError("model validation evidence could not be saved", "model_call_check_failed", { cause });
       }
     };
-    const checkpoint = async (phase?: CallPhase) => {
+    const checkpoint = async (phase?: CallPhase | "tool") => {
       if (!observer || (observer.singleCall && !phase)) return;
+      const reason = phase === "dispatch" || phase === "tool" ? undefined : "progress";
       updateTrace();
       try {
         await timeout.run(() => {
-          if (observer.singleCall && phase !== "admission") return observer.singleCall.assertActive();
+          if (observer.singleCall && phase !== "admission") return observer.singleCall.assertActive(reason);
           const progress = structuredClone(report);
           // This is the only intermediate snapshot. It must never imply that dispatch is still safe.
           if (observer.singleCall) progress.modelCalls[0]!.status = "unknown";
-          return observer.checkpoint(progress);
+          return observer.checkpoint(progress, reason);
         });
       } catch (cause) {
         timeout.check();
@@ -174,7 +175,7 @@ export class SmallHourRuntime {
     };
     const checkpointToolStart = async (call: ToolCallRecord) => {
       call.status = "unknown";
-      try { await checkpoint(); }
+      try { await checkpoint("tool"); }
       catch (cause) { call.status = "not_started"; throw cause; }
     };
     try {

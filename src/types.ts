@@ -202,8 +202,8 @@ export interface ToolCallRecord {
 }
 
 export interface TurnObserver {
-  singleCall?: { assertActive(): void };
-  checkpoint(report: Readonly<TurnReport>): void | Promise<void>;
+  singleCall?: { assertActive(phase?: "progress"): void };
+  checkpoint(report: Readonly<TurnReport>, phase?: "progress"): void | Promise<void>;
 }
 
 export interface TurnInputBase {
