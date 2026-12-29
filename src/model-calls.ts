@@ -8,7 +8,7 @@ import { RuntimeError, type ModelCallContext, type ModelCallHooks, type ModelCal
 
 class ProviderFailure extends Error {}
 
-export type CallPhase = "admission" | "dispatch" | "settlement" | "recorded";
+export type CallPhase = "admission" | "dispatch" | "settlement";
 
 export async function completeModelCall(
   provider: ModelProvider,
@@ -59,7 +59,7 @@ export async function completeModelCall(
               call = { callId: call.callId, provider: call.provider, attempt: call.attempt, hop: call.hop,
                 ...(call.trace ? { trace: call.trace } : {}), status: "not_started", admission: "denied", accounting: "unrecorded" };
               report.modelCalls[callIndex] = call;
-              await options.checkpoint?.("recorded");
+              await options.checkpoint?.();
             }
             throw new RuntimeError("host denied model call", "model_call_denied");
           }
@@ -110,7 +110,7 @@ export async function completeModelCall(
           await options.checkpoint?.("settlement");
           await record({ errorCode: "provider_failed", durationMs: Math.max(0, performance.now() - startedAt) });
           if (options.hooks?.record) {
-            await options.checkpoint?.("recorded");
+            await options.checkpoint?.();
             if (call.accounting === "unrecorded") throw new RuntimeError("failed model call accounting remains unsettled", "model_call_accounting_failed", { cause: error });
           }
           throw new ProviderFailure("provider failed", { cause: error });
@@ -131,7 +131,7 @@ export async function completeModelCall(
         } catch (cause) { invalidStop = cause; }
         await options.checkpoint?.("settlement");
         await record({ response, durationMs: Math.max(0, performance.now() - startedAt) });
-        if (options.hooks?.record) await options.checkpoint?.("recorded");
+        if (options.hooks?.record) await options.checkpoint?.();
         if (invalidStop) throw new RuntimeError("provider returned invalid stop evidence", "invalid_provider_stop", { cause: invalidStop });
         return { response, call };
       } catch (error) { failure = error; throw error; }

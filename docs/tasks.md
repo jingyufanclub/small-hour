@@ -52,7 +52,9 @@ Claims consume attempts, including permission deferrals and recovery. [Opted-in 
 
 Completed steps reuse saved results. Rejected model output rejects the task. Deferral reserves no ordering.
 
-A new model step checks application permission before preparation, admission, dispatch and final acceptance. Tools still require permission before effects. Internal progress and accounting check the claim and cancellation independently. If permission changes during a paid call, a current worker can settle reported usage without accepting the result.
+The application authorizes each new model step before preparation, each provider send or tool execution, and acceptance of the result. Progress and accounting check worker ownership and cancellation independently.
+
+The spending hook decides whether to reserve funds. If reservation needs a separate permission check, put it in that hook. A refusal at dispatch releases an unused reservation when settlement succeeds. A current worker can settle usage from a paid call even when the application refuses the result.
 
 Leases renew between steps. Allow longer than the longest step because there is no heartbeat. After the last step, the runner verifies the lease and cancellation state before clearing the claim in the same transaction. Stale workers cannot commit later local steps or finalize work. Remote effects need duplicate protection.
 

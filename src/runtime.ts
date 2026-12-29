@@ -156,9 +156,9 @@ export class SmallHourRuntime {
         throw new RuntimeError("model validation evidence could not be saved", "model_call_check_failed", { cause });
       }
     };
-    const checkpoint = async (phase?: CallPhase) => {
-      if (!observer || (observer.singleCall && (!phase || phase === "recorded"))) return;
-      const reason = phase === "settlement" || phase === "recorded" ? "progress" : undefined;
+    const checkpoint = async (phase?: CallPhase | "tool") => {
+      if (!observer || (observer.singleCall && !phase)) return;
+      const reason = phase === "dispatch" || phase === "tool" ? undefined : "progress";
       updateTrace();
       try {
         await timeout.run(() => {
@@ -175,7 +175,7 @@ export class SmallHourRuntime {
     };
     const checkpointToolStart = async (call: ToolCallRecord) => {
       call.status = "unknown";
-      try { await checkpoint(); }
+      try { await checkpoint("tool"); }
       catch (cause) { call.status = "not_started"; throw cause; }
     };
     try {
