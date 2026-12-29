@@ -82,7 +82,7 @@ type StoredTask = Omit<TaskState, "steps" | "claim"> & { plan: Plan; token: stri
 type Key = Pick<OperationRequest, "scope" | "id">;
 type ModelRecovery = ModelStepRecoveryDecision & { stepId: string };
 type ClaimSelection = { key?: Key; recovery?: never } | { key: Key; recovery: ModelRecovery | "delivery" };
-type ClaimResult = { task: StoredTask; unresolvedModel: boolean };
+type ClaimResult = { task: StoredTask; unresolvedModel: boolean; firstModelAttempt: string | undefined };
 
 function nonempty(value: unknown): asserts value is string {
   if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected a nonempty string");
@@ -361,7 +361,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     return this.executeClaimed(claimed, options);
   }
 
-  private async executeClaimed({ task: claimed, unresolvedModel }: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
+  private async executeClaimed({ task: claimed, unresolvedModel, firstModelAttempt }: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
     if (claimed.status !== "running") return this.inspect(claimed);
     if (!recovery && unresolvedModel) {
       return this.finish(claimed, "uncertain", "model_step_unresolved");
@@ -400,7 +400,8 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       stepId = step.id;
       const request = operation(claimed, step);
       let localAttempt = false;
-      const previousModel = step.kind === "model" ? this.models.inspect(request) : undefined;
+      const previousAttempt = step === first ? firstModelAttempt
+        : step.kind === "model" ? this.models.inspect(request)?.attemptId : undefined;
       try {
         let result: unknown;
         if (step.kind === "local") {
@@ -419,7 +420,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           }
         } else {
           const recovering = recovery?.stepId === step.id;
-          if (previousModel && !recovering) checkClaim();
+          if (previousAttempt && !recovering) checkClaim();
           else assertActive();
           const prepared = sync(step.prepare(context()));
           const signal = options.signal && prepared.input.signal ? AbortSignal.any([options.signal, prepared.input.signal]) : options.signal ?? prepared.input.signal;
@@ -449,7 +450,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         this.fenced(claimed);
         if (error instanceof TaskStopped) stopped = error;
         const model = step.kind === "model" ? this.models.inspect(request) : undefined;
-        if (model && model.attemptId !== previousModel?.attemptId && isAdmissionPause(model)) {
+        if (model && model.attemptId !== previousAttempt && isAdmissionPause(model)) {
           return { ...this.pauseAdmission(claimed, request, model.checkpoint), error };
         }
         const unknown = model && (model.status === "started" || model.report.modelCalls.some(call => call.status === "unknown")
@@ -594,14 +595,14 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
             .run(status, reason, recordTime(this.now, task.updatedAt), task.scope, task.id));
         }
-        return { task: this.required(task), unresolvedModel };
+        return { task: this.required(task), unresolvedModel, firstModelAttempt: undefined };
       }
       const leaseUntil = now + this.leaseMs; integer(leaseUntil);
       const token = randomUUID(), updatedAt = recordTime(this.now, task.updatedAt);
       this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = 'running', token = ?, worker_id = ?, lease_until = ?, attempts = attempts + 1, reason = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
         .run(token, this.workerId, leaseUntil, updatedAt, task.scope, task.id));
       return { task: { ...task, status: "running" as const, token, workerId: this.workerId, leaseUntil,
-        attempts: task.attempts + 1, reason: null, updatedAt }, unresolvedModel };
+        attempts: task.attempts + 1, reason: null, updatedAt }, unresolvedModel, firstModelAttempt: snapshot.steps[0]?.model?.attemptId };
     });
   }
 
