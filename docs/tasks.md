@@ -22,7 +22,7 @@ Context includes the task, step ID, preceding results, signal, and `assertActive
 
 ## Run work
 
-`run({ scope, id }, { signal? })` selects only that task. `runNext({ signal? })` selects the next eligible task. Both return inspected state with any transient `error`, or `undefined` when none is eligible. Targeting never falls through to another task.
+`run({ scope, id }, { signal? })` selects only that task. `runNext({ signal? })` selects the next eligible task. Both return task state with any transient `error`, or `undefined` when none is eligible. Targeting never falls through to another task.
 
 ```mermaid
 flowchart LR
@@ -39,7 +39,7 @@ flowchart LR
     Steps -->|Local, delivery or replayed| Done
     Done -->|More steps| Renew[Renew the lease]
     Renew --> Steps
-    Done -->|Finished| Saved[Verify and clear the claim, then return state]
+    Done -->|Finished| Saved[Clear the live claim with a guarded update and return state]
     Steps -->|Opted-in admission refusal| Pause[Pause]
     Pause -->|Application retryModel| Claim
 ```
@@ -50,7 +50,7 @@ A **claim** gives temporary ownership until its **lease** expires after `leaseMs
 
 Claims consume attempts, including permission deferrals and recovery. [Opted-in admission pauses](admission-pauses.md) preserve the allowance and require explicit resumption. Permission returns `allow`, `rejected` with a reason, or `deferred` with a reason/due time.
 
-Completed steps reuse saved results. Rejected model output rejects the task. Deferral reserves no ordering.
+A new first local step uses the claim’s receipt check. A single local step returns its committed receipt with the final task status. Recovery reads saved results. Rejected model output rejects the task. Deferral reserves no ordering.
 
 The application authorizes each new model step before preparation, each provider send or tool execution, and acceptance of the result. Progress and accounting check worker ownership and cancellation independently.
 
