@@ -424,7 +424,10 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           const prepared = sync(step.prepare(context()));
           const signal = options.signal && prepared.input.signal ? AbortSignal.any([options.signal, prepared.input.signal]) : options.signal ?? prepared.input.signal;
           const input = signal ? { ...prepared.input, signal } : prepared.input;
-          const guard = { assertActive, ...(step.recovery && { recovery: step.recovery }) };
+          const guard = {
+            assertActive: (phase?: "progress") => phase === "progress" ? checkClaim() : assertActive(),
+            ...(step.recovery && { recovery: step.recovery }),
+          };
           let saved;
           if (recovery && recovering) {
             const { stepId: _stepId, ...decision } = recovery;

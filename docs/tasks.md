@@ -32,9 +32,14 @@ flowchart LR
     Next --> Claim
     Claim -->|claimed| Steps[Authorize and verify the live claim before effects]
     Claim -->|unavailable| Idle[Return undefined]
-    Steps -->|More steps| Renew[Renew the lease]
+    Steps -->|Provider responds| Record[Check the claim and record usage]
+    Record --> Accept{Still authorized to accept the result?}
+    Accept -->|Yes| Done[Step complete]
+    Accept -->|No| Stop[Withhold the result]
+    Steps -->|Local, delivery or replayed| Done
+    Done -->|More steps| Renew[Renew the lease]
     Renew --> Steps
-    Steps -->|Finished| Saved[Verify and clear the claim, then return state]
+    Done -->|Finished| Saved[Verify and clear the claim, then return state]
     Steps -->|Opted-in admission refusal| Pause[Pause]
     Pause -->|Application retryModel| Claim
 ```
@@ -45,7 +50,9 @@ A **claim** gives temporary ownership until its **lease** expires after `leaseMs
 
 Claims consume attempts, including permission deferrals and recovery. [Opted-in admission pauses](admission-pauses.md) preserve the allowance and require explicit resumption. Permission returns `allow`, `rejected` with a reason, or `deferred` with a reason/due time.
 
-Completed steps reuse saved results. New steps recheck permission; rejected model output rejects the task. Deferral reserves no ordering.
+Completed steps reuse saved results. Rejected model output rejects the task. Deferral reserves no ordering.
+
+A new model step checks application permission before preparation, admission, dispatch and final acceptance. Tools still require permission before effects. Internal progress and accounting check the claim and cancellation independently. If permission changes during a paid call, a current worker can settle reported usage without accepting the result.
 
 Leases renew between steps. Allow longer than the longest step because there is no heartbeat. After the last step, the runner verifies the lease and cancellation state before clearing the claim in the same transaction. Stale workers cannot commit later local steps or finalize work. Remote effects need duplicate protection.
 
