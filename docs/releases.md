@@ -1,14 +1,20 @@
 # Install and upgrade
 
-Requires Node.js 26.10+ with ESM imports. Install the built [0.20.0 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.20.0):
+Requires Node.js 26.10+ with ESM imports. Install the built [0.21.0 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.21.0):
 
 ```sh
-npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.20.0/small-hour-0.20.0.tgz
+npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.21.0/small-hour-0.21.0.tgz
 ```
 
 Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Releases include `SHA256SUMS`.
 
 Artifacts include JavaScript and TypeScript declarations. Public npm publication is not configured. Source installs require `nvm use`, `npm ci`, and `npm run build` at a pinned commit.
+
+## Task authorization
+
+Upgrading from 0.20.0 requires no storage changes. The [task runner](tasks.md) checks workflow permission before preparing a new model step, sending a request, executing a tool and accepting the result. The spending hook decides whether to reserve funds. Put any separate reservation policy in that hook.
+
+Check direct [model-step guards](model-steps.md) before upgrading. They can receive `"progress"` during bookkeeping. A worker that still owns its claim can settle a paid call even if the application refuses the answer. A refusal before dispatch releases an unused reservation when settlement succeeds.
 
 ## Single-call progress
 
