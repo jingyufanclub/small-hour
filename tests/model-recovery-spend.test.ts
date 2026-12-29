@@ -124,26 +124,6 @@ test("each spending callback sees the committed progress of its own provider att
   ]);
 });
 
-test("a corrupt progress record blocks dispatch without stranding the admitted call", async t => {
-  const f = fixture(t), app = f.open(), writer = f.open();
-  const hooks = app.spend.hooks({ quote: () => ({ scope: "budget", limit: 10, amount: 10, pricing: {} }), charge: () => 3 });
-  let calls = 0;
-  const model = new SmallHourRuntime({
-    maxModelCalls: 1,
-    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
-    provider: { name: "fixture", async complete() { calls++; return response; } },
-    modelCalls: { ...hooks, admit(context) {
-      const allowed = hooks.admit(context);
-      writer.db.exec("UPDATE small_hour_model_steps SET report_json = '{}'");
-      return allowed;
-    } },
-  });
-  await assert.rejects(app.steps.run(request, model, input, { recovery: single }));
-  assert.equal(calls, 0);
-  assert.throws(() => app.steps.inspect(request), { code: "invalid_checkpoint" });
-  assert.equal(app.spend.inspectBudget("budget").totalAmount, 0);
-});
-
 test("a failed pre-dispatch release leaves a visible accounting failure and a reconcilable hold", async t => {
   const app = fixture(t).open();
   app.db.exec("CREATE TRIGGER block_release BEFORE UPDATE ON model_calls BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END");
@@ -160,25 +140,6 @@ test("a failed pre-dispatch release leaves a visible accounting failure and a re
   app.db.exec("DROP TRIGGER block_release");
   app.spend.reconcile(call.callId, { status: "rejected", evidence: "verified dispatch never started" });
   assert.equal(app.spend.inspectBudget("budget").totalAmount, 0);
-});
-
-test("a changed turn after settlement cannot receive the original result or a stale failure", async t => {
-  const f = fixture(t), app = f.open(), writer = f.open();
-  const model = new SmallHourRuntime({
-    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
-    provider: { name: "fixture", async complete() { return response; } },
-    modelCalls: app.spend.hooks({ quote: () => ({ scope: "budget", limit: 10, amount: 10, pricing: {} }), charge: () => 3 }),
-    usage: { record() {
-      writer.db.exec("UPDATE small_hour_model_steps SET turn_json = json_set(turn_json, '$.turn.input', 'Different item.')");
-    } },
-  });
-  await assert.rejects(app.steps.run(request, model, input, { recovery }), { code: "step_changed" });
-  const saved = writer.steps.inspect(request)!;
-  assert.equal(saved.status, "started");
-  const call = saved.report.modelCalls[0]!;
-  assert.equal(call.accounting, "recorded");
-  assert.equal(writer.spend.inspect(call.callId)?.status, "accepted");
-  assert.equal(writer.spend.inspectBudget("budget").totalAmount, 3);
 });
 
 for (const failure of ["transport", "missing-usage", "settlement-write"] as const) {

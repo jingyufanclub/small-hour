@@ -17,7 +17,7 @@ Version changing instructions, context sources, provider settings, validators an
 
 ## What gets saved?
 
-The store commits the start before loading context. By default it checkpoints progress through admission, dispatch, response, accounting and tools.
+SQLite fixes the original request at insertion. Progress writes match the operation key, active attempt ID and running status. An interrupted attempt can still report usage after takeover, so recovery preserves that history. By default the store checkpoints progress through admission, dispatch, response, accounting and tools.
 
 For tool-free [recovery](model-recovery.md) with a runtime limited to one model call per attempt, set `progress: "single-call"` inside `recovery`. The step records one call ID before admission. Dispatch and settlement check that the same attempt still owns the work. Until completion or failure, its report says `unknown`. Use that ID to verify the [actual charge](spending-records.md) before authorizing recovery. Use this contract only with compatible readers and a new operation identity.
 

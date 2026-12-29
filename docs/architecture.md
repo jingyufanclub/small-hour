@@ -28,7 +28,7 @@ flowchart LR
     Calls --> Adapter["Provider adapter: explicit settings to wire fields"]
     Adapter --> Endpoint["Selected model endpoint"]
     Endpoint --> Result["Response or failure"]
-    Result -->|Single-call step| Saved["Final result or failure"]
+    Result -->|Single-call step| Saved["Save result or failure for the active attempt"]
     Result -->|Default| Detailed["Progress checkpoints and final outcome"]
     Calls -. "IDs, timing, safe error codes" .-> Diagnostics["Operational diagnostics"]
 ```

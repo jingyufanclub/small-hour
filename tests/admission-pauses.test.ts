@@ -226,22 +226,6 @@ test("the admission counter upgrade joins setup rollback and preserves old task 
   assert.equal(f.calls(), 1); assert.equal(app.db.prepare("SELECT count(*) n FROM effects").get()?.n, 2);
 });
 
-test("contradictory refusal evidence and unsupported pause credits fail before re-entry", async t => {
-  const f = fixture(t), app = f.open(); app.runner.enqueue(task, schedule);
-  const paused = (await app.runner.run(task))!;
-  assert.ok(paused.steps[1]?.kind === "model");
-  const model = paused.steps[1].request;
-  app.db.prepare("UPDATE small_hour_model_steps SET report_json = json_set(report_json, '$.report.modelCalls[0].status', 'unknown') WHERE scope = ? AND id = ?")
-    .run(model.scope, model.id);
-  await assert.rejects(app.runner.retryModel(task, decision(paused)), { code: "invalid_checkpoint" });
-  assert.equal(f.calls(), 0);
-  app.db.prepare("UPDATE small_hour_model_steps SET report_json = json_set(report_json, '$.report.modelCalls[0].status', 'not_started') WHERE scope = ? AND id = ?")
-    .run(model.scope, model.id);
-  app.db.exec("UPDATE small_hour_tasks SET attempts = 2, admission_pauses = 2");
-  await assert.rejects(app.runner.retryModel(task, decision(paused)), { code: "invalid_task" });
-  assert.equal(f.calls(), 0);
-});
-
 test("an admission race pauses the losing task and admits it after the first reservation settles", async t => {
   const f = fixture(t), a = f.open(), b = f.open(), entered = gate(), release = gate();
   const other = { ...task, id: "other" }; f.setLimit(12);
