@@ -320,7 +320,7 @@ export class SqliteModelStepStore {
       const saved = this.load(checked, this.row(checked)), { state } = saved;
       if (saved.turnJson !== contract) throw new ModelStepError("contract_conflict", "Recovery cannot change the saved turn contract.");
       if (state.checkpoint !== approved.checkpoint) throw new ModelStepError("stale_checkpoint", "The inspected model step has changed.", { state });
-      if (state.status === "completed") return { state, replayed: true };
+      if (state.status === "completed") return { state, replayed: true as const };
       if (!state.recovery) throw new ModelStepError("recovery_not_allowed", "This model step did not opt into recovery before execution.", { state });
       if (attemptCount(state.attempts, state.recovery) >= state.recovery.maxAttempts
         || callCount(state.attempts, state.recovery) >= state.recovery.maxModelCalls) {
@@ -332,12 +332,14 @@ export class SqliteModelStepStore {
         : { attemptId: state.attemptId, status: "superseded", report: state.report, recovery: approved };
       const attemptId = randomUUID();
       const report: TurnReport = { agentId: state.report.agentId, turnId: state.report.turnId, hops: 0, toolCalls: [], modelCalls: [], usage: [] };
+      const updatedAt = recordTime(this.now, state.updatedAt);
       const changed = this.database.prepare(`UPDATE small_hour_model_steps
         SET attempt_id = ?, status = 'started', report_json = ?, result_json = NULL, error_code = NULL, updated_at = ?
         WHERE scope = ? AND id = ? AND attempt_id = ? AND status <> 'completed'`)
-        .run(attemptId, canonicalJson({ report, attempts: [...saved.archived, archived] }), recordTime(this.now, state.updatedAt), checked.scope, checked.id, state.attemptId);
+        .run(attemptId, canonicalJson({ report, attempts: [...saved.archived, archived] }), updatedAt, checked.scope, checked.id, state.attemptId);
       if (Number(changed.changes) !== 1) throw new ModelStepError("step_changed", "The recovery attempt was not recorded.");
-      return { state: this.load(checked, this.row(checked)).state, replayed: false };
+      return { replayed: false as const, state: { attemptId, report, status: "started" as const,
+        createdAt: state.createdAt, updatedAt, recovery: state.recovery } };
     });
     if (started.replayed) return this.replay(started.state, selected);
     return this.execute(checked, runtime, selected, started.state, assertActive);
