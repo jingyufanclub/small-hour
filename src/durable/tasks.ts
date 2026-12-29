@@ -82,7 +82,7 @@ type StoredTask = Omit<TaskState, "steps" | "claim"> & { plan: Plan; token: stri
 type Key = Pick<OperationRequest, "scope" | "id">;
 type ModelRecovery = ModelStepRecoveryDecision & { stepId: string };
 type ClaimSelection = { key?: Key; recovery?: never } | { key: Key; recovery: ModelRecovery | "delivery" };
-type ClaimResult = { task: StoredTask; unresolvedModel: boolean; firstModelAttempt: string | undefined };
+type ClaimResult = { task: StoredTask; unresolvedModel: boolean; firstModelAttempt?: string | undefined; newLocal?: boolean };
 
 function nonempty(value: unknown): asserts value is string {
   if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected a nonempty string");
@@ -248,7 +248,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     } finally { this.database.exec("RELEASE SAVEPOINT small_hour_task_inspect"); }
   }
 
-  private snapshot(task: StoredTask): TaskState {
+  private snapshot(task: StoredTask, local?: OperationReceipt<unknown>): TaskState {
     const { plan, token, workerId, scheduleJson: _schedule, ...state } = task;
     const steps: TaskStepState[] = plan.map(step => {
       const request = step.kind === "delivery" ? identity(task) : operation(task, step);
@@ -266,7 +266,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           : { id: step.id, kind: "delivery", request, delivery, status: delivery.attempts.length ? "unresolved" : "not_started" };
       }
       if (step.kind === "local") {
-        const receipt = this.operations.find(request, value => value);
+        const receipt = local?.id === step.id ? local : this.operations.find(request, value => value);
         return receipt ? { id: step.id, kind: "local", request, status: "completed", result: receipt.result, receipt }
           : { id: step.id, kind: "local", request, status: "not_started" };
       }
@@ -361,13 +361,14 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     return this.executeClaimed(claimed, options);
   }
 
-  private async executeClaimed({ task: claimed, unresolvedModel, firstModelAttempt }: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
+  private async executeClaimed({ task: claimed, unresolvedModel, firstModelAttempt, newLocal }: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
     if (claimed.status !== "running") return this.inspect(claimed);
     if (!recovery && unresolvedModel) {
       return this.finish(claimed, "uncertain", "model_step_unresolved");
     }
     const workflow = this.definition(claimed);
     const results = new Map<string, unknown>();
+    let singleReceipt: OperationReceipt<unknown> | undefined;
     const first = workflow.steps[0];
     if (!first) throw new TaskError("invalid_task", "A workflow requires ordered steps.");
     let stepId = first.id, stopped: TaskStopped | undefined;
@@ -405,18 +406,21 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       try {
         let result: unknown;
         if (step.kind === "local") {
-          checkClaim();
-          const existing = this.operations.find(request, step.parseResult);
+          const fresh = step === first && newLocal;
+          if (!fresh) checkClaim();
+          const existing = fresh ? undefined : this.operations.find(request, step.parseResult);
           if (existing) result = existing.result;
           else {
             localAttempt = true;
-            result = this.transaction(() => {
+            const receipt = this.transaction(() => {
               assertActive();
               const saved = this.operations.commit(request, { execute: db => sync(step.execute(db, context())), parseResult: step.parseResult });
               assertActive();
-              return saved.receipt.result;
+              return saved.receipt;
             });
             localAttempt = false;
+            result = receipt.result;
+            if (workflow.steps.length === 1) singleReceipt = receipt;
           }
         } else {
           const recovering = recovery?.stepId === step.id;
@@ -467,7 +471,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         return { ...this.finish(claimed, "failed", claimed.attempts - claimed.admissionPauses >= claimed.maxAttempts ? "attempt_limit" : "step_failed"), error };
       }
     }
-    return this.finish(claimed, "completed", null);
+    return this.finish(claimed, "completed", null, claimed.dueAt, singleReceipt);
   }
 
   async retryModel(key: Key, decision: ModelRecovery, options: { signal?: AbortSignal } = {}): Promise<TaskRunResult | undefined> {
@@ -595,14 +599,15 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
             .run(status, reason, recordTime(this.now, task.updatedAt), task.scope, task.id));
         }
-        return { task: this.required(task), unresolvedModel, firstModelAttempt: undefined };
+        return { task: this.required(task), unresolvedModel };
       }
       const leaseUntil = now + this.leaseMs; integer(leaseUntil);
       const token = randomUUID(), updatedAt = recordTime(this.now, task.updatedAt);
       this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = 'running', token = ?, worker_id = ?, lease_until = ?, attempts = attempts + 1, reason = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
         .run(token, this.workerId, leaseUntil, updatedAt, task.scope, task.id));
       return { task: { ...task, status: "running" as const, token, workerId: this.workerId, leaseUntil,
-        attempts: task.attempts + 1, reason: null, updatedAt }, unresolvedModel, firstModelAttempt: snapshot.steps[0]?.model?.attemptId };
+        attempts: task.attempts + 1, reason: null, updatedAt }, unresolvedModel,
+        firstModelAttempt: snapshot.steps[0]?.model?.attemptId, newLocal: snapshot.steps[0]?.kind === "local" && snapshot.steps[0].status === "not_started" };
     });
   }
 
@@ -640,14 +645,23 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     });
     return this.inspect(task)!;
   }
-  private finish(task: StoredTask, status: Exclude<TaskStatus, "queued" | "running">, reason: string | null, dueAt = task.dueAt): TaskState {
-    this.transaction(() => {
-      const current = this.fenced(task);
-      if (current.cancellationReason && status !== "uncertain") { status = "cancelled"; reason = current.cancellationReason; }
-      this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, due_at = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ? AND token = ?`)
-        .run(status, reason, dueAt, recordTime(this.now, current.updatedAt), task.scope, task.id, task.token));
+  private finish(task: StoredTask, status: Exclude<TaskStatus, "queued" | "running">, reason: string | null,
+    dueAt = task.dueAt, singleReceipt?: OperationReceipt<unknown>): TaskState {
+    const saved = this.transaction(() => {
+      const now = this.time();
+      const row = this.database.prepare(`UPDATE small_hour_tasks SET
+        status = CASE WHEN cancellation_reason IS NOT NULL AND ? <> 'uncertain' THEN 'cancelled' ELSE ? END,
+        reason = CASE WHEN ? = 'uncertain' THEN ? ELSE coalesce(cancellation_reason, ?) END,
+        due_at = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = max(coalesce(updated_at, 0), ?)
+        WHERE scope = ? AND id = ? AND format_version = 2 AND status = 'running' AND token = ? AND lease_until > ?
+        RETURNING status, reason, cancellation_reason AS cancellationReason, updated_at AS updatedAt`)
+        .get(status, status, status, reason, reason, dueAt, now, task.scope, task.id, task.token, now) as
+          Pick<StoredTask, "status" | "reason" | "cancellationReason" | "updatedAt"> | undefined;
+      if (!row) throw new TaskError("claim_lost", "This worker no longer owns the task.");
+      return row;
     });
-    return this.inspect(task)!;
+    if (!singleReceipt) return this.inspect(task)!;
+    return this.snapshot({ ...task, ...saved, dueAt, token: null, workerId: null, leaseUntil: null }, singleReceipt);
   }
   private definition(task: Pick<OperationRequest, "kind" | "version">): TaskWorkflow<Database> {
     const workflow = this.workflows.find(value => value.kind === task.kind && value.version === task.version);
