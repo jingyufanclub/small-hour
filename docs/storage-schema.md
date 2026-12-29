@@ -40,6 +40,9 @@ erDiagram
     small_hour_model_steps {
         TEXT scope PK
         TEXT id PK
+        TEXT input_json "fixed operation input"
+        TEXT turn_json "fixed instructions and recovery contract"
+        TEXT attempt_id "current attempt"
         TEXT report_json "calls, refusals and recovery evidence"
         TEXT result_json "completed result, if available"
     }

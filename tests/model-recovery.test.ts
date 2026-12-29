@@ -213,36 +213,6 @@ test("two concurrent recovery decisions cannot both start from one inspected che
   assert.equal(calls, 2); assert.equal(other.store.inspect(request)!.attempts.length, 2);
 });
 
-test("corrupt recovery contracts, history, and evidence cannot authorize another attempt", async t => {
-  const { store, db } = fixture(t); let calls = 0;
-  const model = runtime({ name: "fixture", async complete() { calls++; return truncated; } });
-  await assert.rejects(store.run(request, model, input, { recovery }));
-  await assert.rejects(store.recover(request, model, input, decision(store)));
-  const approved = decision(store);
-  const row = db.prepare("SELECT turn_json, report_json FROM small_hour_model_steps").get();
-  assert.ok(typeof row?.turn_json === "string" && typeof row.report_json === "string");
-  const originalTurn = JSON.parse(row.turn_json), originalReport = JSON.parse(row.report_json);
-  const corruptions: Array<(turn: any, report: any) => void> = [
-    turn => { turn.recovery.maxAttempts = 0; },
-    turn => { turn.recovery.sideEffectFree = false; },
-    turn => { turn.turnId = "different-turn"; },
-    (_turn, report) => { report.attempts[0].recovery.checkpoint = "not-an-inspected-checkpoint"; },
-    (_turn, report) => { delete report.attempts[0].recovery.evidence; },
-    (_turn, report) => { report.attempts[0].attemptId = store.inspect(request)!.attemptId; },
-    (_turn, report) => { report.report.choice = { id: "different-authority" }; },
-    (_turn, report) => { report.attempts[0].status = "completed"; },
-  ];
-  for (const corrupt of corruptions) {
-    db.prepare("UPDATE small_hour_model_steps SET turn_json = ?, report_json = ?").run(row.turn_json, row.report_json);
-    const turn = structuredClone(originalTurn), report = structuredClone(originalReport);
-    corrupt(turn, report);
-    db.prepare("UPDATE small_hour_model_steps SET turn_json = ?, report_json = ?").run(JSON.stringify(turn), JSON.stringify(report));
-    assert.throws(() => store.inspect(request), { code: "invalid_checkpoint" });
-    await assert.rejects(store.recover(request, model, input, approved), { code: "invalid_checkpoint" });
-  }
-  assert.equal(calls, 2);
-});
-
 for (const stage of ["before-takeover", "after-takeover", "after-provider"]) {
   test(`process death ${stage} preserves recovery ownership and requires another explicit decision`, { timeout: 10000 }, async t => {
     const app = fixture(t);

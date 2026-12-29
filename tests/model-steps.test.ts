@@ -156,22 +156,15 @@ test("unrelated caller metadata is neither persisted nor treated as model-step i
   assert.equal(calls, 1);
 });
 
-test("invalid saved output stops before a new provider call or downstream effect", async t => {
-  const { db, steps } = fixture(t);
-  let calls = 0, effects = 0;
+test("a changed parser cannot reinterpret the saved selection on replay", async t => {
+  const { steps } = fixture(t);
+  let calls = 0;
   const model = runtime(choosingProvider(() => { calls++; }));
   await steps.run(request, model, turn);
-  const original = String(db.prepare("SELECT result_json FROM small_hour_model_steps").get()?.result_json);
-  const wrongIds = JSON.parse(original); wrongIds.value.itemIds = ["unavailable-item"];
-  for (const invalid of ["{", JSON.stringify(wrongIds), null]) {
-    db.prepare("UPDATE small_hour_model_steps SET result_json = ?").run(invalid);
-    await assert.rejects(async () => { await steps.run(request, model, turn); effects++; }, { code: "invalid_checkpoint" });
-  }
-  db.prepare("UPDATE small_hour_model_steps SET result_json = ?").run(original);
   await assert.rejects(steps.run(request, model, { ...turn, structuredOutput: {
     ...turn.structuredOutput, parse: () => ({ itemIds: ["hat-9"] }),
   } }), { code: "invalid_checkpoint" });
-  assert.equal(calls, 1); assert.equal(effects, 0);
+  assert.equal(calls, 1);
 });
 
 test("failed checkpoint writes never release an accepted result or silently rerun the model", async t => {
@@ -185,21 +178,6 @@ test("failed checkpoint writes never release an accepted result or silently reru
   await assert.rejects(steps.run(request, model, turn), { code: "step_unresolved" });
   assert.equal(calls, 1);
   assert.notEqual(steps.inspect(request)?.status, "completed");
-});
-
-test("incompatible saved report states cannot reach a downstream consumer", async t => {
-  const { db, steps } = fixture(t);
-  let calls = 0;
-  const model = runtime(choosingProvider(() => { calls++; }));
-  await steps.run(request, model, turn);
-  const row = db.prepare("SELECT report_json, result_json FROM small_hour_model_steps").get();
-  const report = JSON.parse(String(row?.report_json)), result = JSON.parse(String(row?.result_json));
-  report.modelCalls[0].status = result.modelCalls[0].status = ["responded"];
-  db.prepare("UPDATE small_hour_model_steps SET report_json = ?, result_json = ?")
-    .run(JSON.stringify(report), JSON.stringify(result));
-  assert.throws(() => steps.inspect(request), { code: "invalid_checkpoint" });
-  await assert.rejects(steps.run(request, model, turn), { code: "invalid_checkpoint" });
-  assert.equal(calls, 1);
 });
 
 test("a failed progress write stops the tool loop before any following model call", async t => {

@@ -150,29 +150,6 @@ test("malformed and over-limit image requests fail before any durable row, conte
   });
 });
 
-for (const recoverable of [false, true]) {
-  test(`malformed saved image content fails closed at inspect, replay, and recovery in format ${recoverable ? 4 : 3}`, async t => {
-    const { db, store } = fixture(t); let calls = 0;
-    const model = runtime({ name: "fixture", async complete() { calls++; return text(); } });
-    const input = turn("Select item-b.");
-    await store.run(request, model, input, recoverable ? { recovery } : undefined);
-    const selected = decision(store), original = String(db.prepare("SELECT turn_json FROM small_hour_model_steps").get()?.turn_json);
-    for (const malformed of [[{ ...png, data: "Zh==" }], [{ ...png, mediaType: "image/gif" }],
-      [{ type: "image", mediaType: "image/png", url: "https://example.invalid/image.png" }],
-      Array.from({ length: 21 }, () => ({ ...png }))]) {
-      const saved = JSON.parse(original); (recoverable ? saved.turn : saved).input = malformed;
-      db.prepare("UPDATE small_hour_model_steps SET turn_json = ?").run(JSON.stringify(saved));
-      assert.throws(() => store.inspect(request), { code: "invalid_checkpoint" });
-      await assert.rejects(store.run(request, model, input, recoverable ? { recovery } : undefined), { code: "invalid_checkpoint" });
-      await assert.rejects(store.recover(request, model, input, selected), { code: "invalid_checkpoint" });
-      assert.equal(calls, 1);
-    }
-    db.prepare("UPDATE small_hour_model_steps SET turn_json = ?").run(original);
-    assert.equal((await store.run(request, model, input, recoverable ? { recovery } : undefined)).replayed, true);
-    assert.equal(calls, 1);
-  });
-}
-
 test("caller mutations after durable preparation cannot change the images executed or checkpointed", async t => {
   const { db, store } = fixture(t), parts = mixed(), expected = structuredClone(parts);
   let entered!: () => void, release!: () => void, calls = 0;

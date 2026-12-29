@@ -10,6 +10,10 @@ Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Release
 
 Artifacts include JavaScript and TypeScript declarations. Public npm publication is not configured. Source installs require `nvm use`, `npm ci`, and `npm run build` at a pinned commit.
 
+## Model step setup on this branch
+
+Before starting workers, run `SqliteModelStepStore.initialize()` or initialize the task runner with its model steps registered. This installs two SQLite triggers, including on existing tables. They reject edits to the request and leave the original row in place on duplicate insert. The store checks any repeated request against that row. No rows need conversion. Keep deletion and maintenance outside active workflows. Previous readers can use the same records.
+
 ## Task authorization
 
 Upgrading from 0.20.0 requires no storage changes. The [task runner](tasks.md) checks workflow permission before preparing a new model step, sending a request, executing a tool and accepting the result. The spending hook decides whether to reserve funds. Put any separate reservation policy in that hook.

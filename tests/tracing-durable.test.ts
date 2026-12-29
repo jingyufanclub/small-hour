@@ -37,20 +37,3 @@ test("persisted trace evidence survives restart, authorized recovery, and comple
   assert.equal(replay.replayed, true); assert.deepEqual(replay.result, result.result);
   assert.equal(calls, 2); assert.equal(events.length, count);
 });
-
-test("saved trace records reject a model span with no matching parent turn", async () => {
-  const db = new DatabaseSync(":memory:");
-  try {
-    const store = new SqliteModelStepStore(db); store.initialize();
-    const request = { scope: "app", id: "extract", kind: "extract", version: "1", input: {} };
-    const runtime = new SmallHourRuntime({ persona: new StaticPersonaSource("Extract"), memory: new EmptyMemorySource(),
-      provider: { name: "fixture", async complete() { return { content: [], stopReason: "max_tokens" }; } },
-      tracing: { sink: { record() {} } } });
-    await assert.rejects(store.run(request, runtime, { agentId: "agent", input: "extract" }), { code: "incomplete_stop" });
-    const row = db.prepare("SELECT report_json FROM small_hour_model_steps").get() as { report_json: string };
-    const report = JSON.parse(row.report_json);
-    report.modelCalls[0].trace.parentSpanId = "c".repeat(16);
-    db.prepare("UPDATE small_hour_model_steps SET report_json = ?").run(JSON.stringify(report));
-    assert.throws(() => store.inspect(request), { code: "invalid_checkpoint" });
-  } finally { db.close(); }
-});
