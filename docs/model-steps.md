@@ -2,7 +2,7 @@
 
 Use `SqliteModelStepStore` when your app must remember a model operation across restarts. A completed result can be returned again without another model call or repeated tools. An unfinished operation stays unresolved until your app investigates.
 
-Import the store from `small-hour/durable/sqlite`, supply a synchronous SQLite 3.35+ connection with `RETURNING` support (plus JSON functions for single-call recovery), and call `initialize()`.
+Import the store from `small-hour/durable/sqlite`, supply a synchronous SQLite 3.35+ connection with `RETURNING` support, and call `initialize()`.
 
 ## Run and inspect
 
@@ -41,8 +41,6 @@ For eligible tool-free work, see [explicit recovery](model-recovery.md). A faile
 ## Transactions and cancellation
 
 Each write uses its own short transaction. Only the creator runs new work. An outer transaction prevents execution.
-
-On the first attempt, progress, completion and failure writes check the previous record in the same SQLite statement, preventing a stale result from replacing a changed turn. Recovery reads current attempt history so late reports can update their own archived evidence without replacing active work.
 
 The optional guard on `run` and `recover` receives `assertActive("progress")` for bookkeeping, including the pre-admission checkpoint. Check worker ownership there. At dispatch, tool execution and final acceptance, `assertActive()` can also enforce application permission. [Tasks](tasks.md) handle this split automatically. Completed replay skips the guard.
 
