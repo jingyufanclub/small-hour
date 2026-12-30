@@ -1,5 +1,6 @@
 import { types } from "node:util";
 import { canonicalJson } from "./json.js";
+import { TaskLocalOperation } from "./tasks.js";
 import { initializeTimestamps, readTimestamps, recordTime, type DurableClockOptions, type RecordTimestamps } from "./lifecycle.js";
 export type { DurableClockOptions, RecordTimestamps } from "./lifecycle.js";
 export { SqliteModelStepStore, ModelStepError, type ModelStepState, type ModelStepResult, type ModelStepGuard,
@@ -118,8 +119,7 @@ export class SqliteOperationStore<Database extends SqliteDatabase> {
       throw new OperationError("async_operation", "Local operations and result parsers must be synchronous.");
     }
     const db = this.database;
-    db.exec("SAVEPOINT small_hour_operation");
-    try {
+    const write = () => {
       const createdAt = recordTime(this.now);
       const inserted = db.prepare(`INSERT INTO small_hour_operation_receipts
         (scope, id, kind, version, input_json, result_json, format_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NULL, 2, ?, ?)
@@ -143,8 +143,15 @@ export class SqliteOperationStore<Database extends SqliteDatabase> {
         if (Number(updated.changes) !== 1) throw new OperationError("invalid_receipt", "The operation receipt changed during execution.");
         receipt = { scope: checked.scope, id: checked.id, kind: checked.kind, version: checked.version, result: parsed, createdAt, updatedAt };
       }
-      db.exec("RELEASE SAVEPOINT small_hour_operation");
       return { receipt, replayed };
+    };
+    // The runner owns the transaction through its final permission and lease checks.
+    if (operation instanceof TaskLocalOperation) return write();
+    db.exec("SAVEPOINT small_hour_operation");
+    try {
+      const saved = write();
+      db.exec("RELEASE SAVEPOINT small_hour_operation");
+      return saved;
     } catch (cause) {
       try {
         db.exec("ROLLBACK TO SAVEPOINT small_hour_operation");
