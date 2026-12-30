@@ -145,6 +145,13 @@ function operation(task: StoredTask, step: Plan[number]): OperationRequest {
     kind: task.kind, version: task.version, input: { input: task.input, steps: task.plan } };
 }
 
+export class TaskLocalOperation<Database> {
+  constructor(private readonly step: Extract<TaskStep<Database>, { kind: "local" }>,
+    private readonly context: () => TaskContext, readonly parseResult: (value: unknown) => unknown) {}
+
+  execute(database: Database): unknown { return sync(this.step.execute(database, this.context())); }
+}
+
 export class SqliteTaskRunner<Database extends SqliteDatabase> {
   private readonly workflows: TaskWorkflow<Database>[];
   private readonly operations: SqliteOperationStore<Database>;
@@ -452,7 +459,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
             localAttempt = true;
             receipt = this.transaction(() => {
               assertActive();
-              const saved = this.operations.commit(request, { execute: db => sync(step.execute(db, context())), parseResult });
+              const saved = this.operations.commit(request, new TaskLocalOperation(step, context, parseResult));
               // BEGIN IMMEDIATE excludes other claim writers, but local work can change permission or outlast the lease.
               authorize();
               this.checkLease(claimed.leaseUntil);
