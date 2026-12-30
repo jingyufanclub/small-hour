@@ -111,7 +111,10 @@ test("an invalid model selection remains inspectable while a recovered accepted 
 
 test("denied calls retain the proposed input and reason without dispatch while disabled capture keeps content out of storage", async t => {
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
-  const store = new SqliteModelCallStore(db, { content: { maxBytes: 16_384 } }); store.initialize();
+  const linked: string[] = [];
+  const store = new SqliteModelCallStore(db, { content: { maxBytes: 16_384 },
+    recordSources(callId) { assert(db.isTransaction); linked.push(callId); } });
+  store.initialize();
   let dispatched = 0;
   const provider: ModelProvider = { name: "provider", async complete() { dispatched++; return response; } };
   const denied = new SmallHourRuntime({ provider, persona: new StaticPersonaSource("Process."), memory: new EmptyMemorySource(),
@@ -119,6 +122,7 @@ test("denied calls retain the proposed input and reason without dispatch while d
   await assert.rejects(denied.turn(input), { code: "model_call_denied" });
   const id = String(db.prepare("SELECT call_id FROM model_calls").get()!.call_id);
   const record = store.inspect(id)!;
+  assert.deepEqual(linked, [id]);
   assert.equal(dispatched, 0); assert.equal(record.denial?.reason, "paused");
   assert.equal(captured<ModelCallRequest>(record.request).messages[0]?.content, input.input);
   assert.equal(record.response, null); assert.equal(record.chargedAmount, 0);
