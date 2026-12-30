@@ -6,7 +6,7 @@ Your app defines and submits tasks and decides when to call the runner. **Small 
 
 ## Define and submit
 
-Construct it with a synchronous SQLite 3.35+ connection with `RETURNING` support, workflows, and `{ leaseMs, now?, workerId? }`. `initialize()` prepares their stores; initialize spending separately.
+Construct it with a synchronous SQLite 3.35+ connection with `RETURNING` support, workflows, and `{ leaseMs, minRemainingLeaseMs?, now?, workerId? }`. `initialize()` prepares their stores; initialize spending separately.
 
 A workflow has `kind`, `version`, ordered unique step IDs, and synchronous `authorize(context)`.
 
@@ -37,7 +37,9 @@ flowchart LR
     Accept -->|Yes| Done[Step complete]
     Accept -->|No| Stop[Withhold the result]
     Steps -->|Local, delivery or replayed| Done
-    Done -->|More steps| Renew[Renew only the current unexpired lease]
+    Done -->|More steps| Time{Enough lease time left?}
+    Time -->|Yes| Steps
+    Time -->|No| Renew[Renew the current unexpired lease]
     Renew --> Steps
     Done -->|Finished| Saved[Clear the live claim with a guarded update and return state]
     Steps -->|Opted-in admission refusal| Pause[Pause]
@@ -50,13 +52,15 @@ A **claim** gives temporary ownership until its **lease** expires after `leaseMs
 
 Claims consume attempts, including permission deferrals and recovery. [Opted-in admission pauses](admission-pauses.md) preserve the allowance and require explicit resumption. Permission returns `allow`, `rejected` with a reason, or `deferred` with a reason/due time.
 
-The claim identifies previously started steps. Recovery reads saved results. Each new local step checks ownership and cancellation inside its write transaction. The transaction excludes competing writers. Permission, worker abort and expiry are checked again before commit. On completion the runner returns the committed local receipts with the final task status and reads model evidence for all attempts. Rejected model output rejects the task. Deferral reserves no ordering.
+A task must be claimed before its steps can start. The first claim starts with empty steps. Recovery reads saved results. Each new local step checks ownership and cancellation inside its write transaction. The transaction excludes competing writers. Permission, worker abort and expiry are checked again before commit. On completion the runner returns committed local receipts and model evidence with the final task status. It reuses newly completed results and reads recovered model histories to include late reports. Rejected model output rejects the task. Deferral reserves no ordering.
 
 The application authorizes each new model step before preparation, each provider send or tool execution, and acceptance of the result. Progress and accounting check worker ownership and cancellation independently.
 
 The spending hook decides whether to reserve funds. If reservation needs a separate permission check, put it in that hook. A refusal at dispatch releases an unused reservation when settlement succeeds. A current worker can settle usage from a paid call even when the application refuses the result.
 
-Leases renew between steps. Allow longer than the longest step because there is no heartbeat. After the last step, the runner verifies the lease and cancellation state before clearing the claim in the same transaction. Stale workers cannot commit later local steps or finalize work. Remote effects need duplicate protection.
+By default, the runner renews between steps to provide a full lease. To skip renewals while enough time remains, set `minRemainingLeaseMs` to an integer from 1 through `leaseMs`. The runner renews only when less than this much time remains. Allow longer than the longest step, including authorization, waiting and saving, because there is no heartbeat.
+
+After the last step, the runner verifies the lease and cancellation state before clearing the claim in the same transaction. Stale workers cannot commit later local steps or finalize work. Remote effects need duplicate protection.
 
 ## Inspect, cancel, recover
 

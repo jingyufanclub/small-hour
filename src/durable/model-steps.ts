@@ -67,6 +67,15 @@ type StepWrite =
   | { status: "completed"; result: string; assertActive(): void }
   | { status: "failed"; errorCode: string };
 
+export class TaskModelRun implements ModelStepOptions {
+  recovery?: ModelRecoveryContract;
+  completed?: Extract<ModelStepState, { status: "completed" }>;
+
+  constructor(readonly assertActive: ModelStepGuard["assertActive"], recovery?: ModelRecoveryContract) {
+    if (recovery) this.recovery = recovery;
+  }
+}
+
 const runningAttempt = "scope = ? AND id = ? AND attempt_id = ? AND status = 'started'";
 
 function object(value: unknown): Record<string, unknown> {
@@ -237,6 +246,13 @@ function preservedReport(previous: TurnReport, next: TurnReport): TurnReport {
   return merged;
 }
 
+function checkpoint(request: CheckedRequest, turn: unknown, recovery: ModelRecoveryContract | undefined,
+  attempt: ModelStepAttempt, archived: ArchivedAttempt[], result: SavedTurn | undefined): string {
+  return "sha256:" + createHash("sha256").update(canonicalJson({ scope: request.scope, id: request.id,
+    kind: request.kind, version: request.version, input: JSON.parse(request.inputJson), turn,
+    format: recovery ? 2 : 1, attempt, archived, result: result ?? null })).digest("hex");
+}
+
 export class SqliteModelStepStore {
   private readonly now: () => number;
   constructor(private readonly database: SqliteDatabase, options: DurableClockOptions = {}) { this.now = options.now ?? Date.now; }
@@ -299,11 +315,19 @@ export class SqliteModelStepStore {
       }
       if (Number(inserted.changes) !== 1) throw new ModelStepError("step_changed", "The started model step was not recorded.");
       assertActive("progress");
-      return { state: { attemptId, report, status: "started" as const, createdAt, updatedAt: createdAt, ...(recovery && { recovery }) },
+      return { storedTurn, state: { attemptId, report, status: "started" as const, createdAt, updatedAt: createdAt, ...(recovery && { recovery }) },
         previous: { archived: [], reportJson: storedReport, updatedAt: createdAt } };
     });
     if (!started.previous) return this.replay(started.state, selected);
-    return this.execute(checked, runtime, selected, started.state, assertActive, started.previous);
+    const saved = await this.execute(checked, runtime, selected, started.state, assertActive, started.previous);
+    if (options instanceof TaskModelRun && saved.result.status !== "rejected") {
+      const { attemptId, createdAt, updatedAt, result } = saved;
+      const report = structuredClone(reportValue(result));
+      const current = { attemptId, status: "completed" as const, report };
+      options.completed = { ...current, result, attempts: [current], createdAt, updatedAt, ...(recovery && { recovery }),
+        checkpoint: checkpoint(checked, JSON.parse(started.storedTurn), recovery, current, [], result) };
+    }
+    return saved;
   }
 
   async recover<T>(request: OperationRequest, runtime: SmallHourRuntime, input: StructuredTurnInput<T>, decision: ModelStepRecoveryDecision, guard?: ModelStepGuard): Promise<ModelStepResult<StructuredTurnResult<T>>>;
@@ -539,10 +563,8 @@ export class SqliteModelStepStore {
       const attempts = [...archived, current];
       if (new Set(attempts.map(attempt => attempt.attemptId)).size !== attempts.length) throw new TypeError("Repeated model attempt identity");
       if (archived.length) distinctCalls(attempts);
-      const checkpoint = "sha256:" + createHash("sha256").update(canonicalJson({ scope: request.scope, id: request.id,
-        kind: row.kind, version: row.version, input: JSON.parse(request.inputJson), turn: storedTurn,
-        format, attempt: current, archived, result: result ?? null })).digest("hex");
-      const base = { attemptId: row.attempt_id, report, checkpoint, attempts, ...readTimestamps(row), ...(recovery ? { recovery } : {}) };
+      const base = { attemptId: row.attempt_id, report, attempts, ...readTimestamps(row), ...(recovery ? { recovery } : {}),
+        checkpoint: checkpoint(request, storedTurn, recovery, current, archived, result) };
       const state: ModelStepState = current.status === "completed" ? { ...base, status: "completed", result: result! }
         : current.status === "failed" ? { ...base, status: "failed", errorCode: current.errorCode } : { ...base, status: "started" };
       return { state, turnJson: canonicalJson(turn), reportJson: row.report_json, archived };
