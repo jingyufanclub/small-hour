@@ -50,7 +50,7 @@ A **claim** gives temporary ownership until its **lease** expires after `leaseMs
 
 Claims consume attempts, including permission deferrals and recovery. [Opted-in admission pauses](admission-pauses.md) preserve the allowance and require explicit resumption. Permission returns `allow`, `rejected` with a reason, or `deferred` with a reason/due time.
 
-The claim identifies previously started steps. Recovery reads saved results. Each new local step checks ownership and cancellation inside its write transaction. The transaction excludes competing writers. Permission, worker abort and expiry are checked again before commit. A single local step returns its committed receipt with the final task status. Rejected model output rejects the task. Deferral reserves no ordering.
+The claim identifies previously started steps. Recovery reads saved results. Each new local step checks ownership and cancellation inside its write transaction. The transaction excludes competing writers. Permission, worker abort and expiry are checked again before commit. On completion the runner returns the committed local receipts with the final task status and reads model evidence for all attempts. Rejected model output rejects the task. Deferral reserves no ordering.
 
 The application authorizes each new model step before preparation, each provider send or tool execution, and acceptance of the result. Progress and accounting check worker ownership and cancellation independently.
 

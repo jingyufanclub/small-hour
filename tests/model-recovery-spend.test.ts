@@ -72,29 +72,42 @@ test("a single call checkpoints its ID before spending and reuses the final resu
   assert.deepEqual(progress, ["started", "completed"]);
 });
 
-test("replacement during admission releases the stale reservation without dispatch", async t => {
-  const f = fixture(t), app = f.open(), other = f.open();
-  const hooks = app.spend.hooks({ quote: () => ({ scope: "budget", limit: 20, amount: 10, pricing: {} }), charge: () => 3 });
-  let calls = 0;
-  const model = new SmallHourRuntime({
-    persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
-    maxModelCalls: 1, retry: { attempts: 1 },
-    provider: { name: "fixture", async complete() { calls++; return response; } },
-    modelCalls: { ...hooks, async admit(context) {
-      const allowed = hooks.admit(context);
+test("replacement before dispatch releases the stale reservation without sending", async t => {
+  for (const phase of ["admission", "dispatch"]) {
+    const f = fixture(t), app = f.open(), other = f.open();
+    const hooks = app.spend.hooks({ quote: () => ({ scope: "budget", limit: 20, amount: 10, pricing: {} }), charge: () => 3 });
+    let calls = 0;
+    const replace = () => {
       const replacement = runtime(other.spend, { name: "fixture", async complete() { return response; } });
-      await other.steps.recover(request, replacement, input, decision(other.steps));
-      return allowed;
-    } },
-  });
-  await assert.rejects(app.steps.run(request, model, input, { recovery: single }), { code: "step_changed" });
-  assert.equal(calls, 0);
-  const state = app.steps.inspect(request)!;
-  assert.equal(state.status, "completed");
-  const old = state.attempts[0]?.report.modelCalls[0];
-  assert.ok(old);
-  assert.equal(app.spend.inspect(old.callId)?.status, "rejected");
-  assert.equal(app.spend.inspectBudget("budget").totalAmount, 3);
+      return other.steps.recover(request, replacement, input, decision(other.steps));
+    };
+    let pending: ReturnType<typeof replace> | undefined;
+    const model = new SmallHourRuntime({
+      persona: new StaticPersonaSource("Describe supplied facts."), memory: new EmptyMemorySource(),
+      maxModelCalls: 1, retry: { attempts: 1 },
+      provider: { name: "fixture", async complete() { calls++; return response; } },
+      tracing: { sink: { record(event) {
+        if (phase === "dispatch" && event.type === "model.request") pending = replace();
+      } } },
+      modelCalls: { ...hooks, async admit(context) {
+        const allowed = hooks.admit(context);
+        if (phase === "admission") await replace();
+        return allowed;
+      } },
+    });
+    await assert.rejects(app.steps.run(request, model, input, { recovery: single }), { code: "step_changed" });
+    await pending;
+    assert.equal(calls, 0);
+    const state = app.steps.inspect(request)!;
+    assert.equal(state.status, "completed");
+    const old = state.attempts[0]?.report.modelCalls[0];
+    assert.ok(old);
+    const unused = app.spend.inspect(old.callId);
+    assert.equal(unused?.status, "rejected");
+    assert.equal(unused?.record?.status, "not_started");
+    assert.deepEqual(unused?.failure, { code: "dispatch_not_started" });
+    assert.equal(app.spend.inspectBudget("budget").totalAmount, 3);
+  }
 });
 
 test("each spending callback sees the committed progress of its own provider attempt", async t => {

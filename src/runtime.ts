@@ -222,7 +222,7 @@ export class SmallHourRuntime {
           ...(input.thinking ? { thinking: { enabled: true as const, budgetTokens: input.thinking.budgetTokens } } : {}),
           ...(input.structuredOutput ? { outputSchema: input.structuredOutput.schema } : {}), signal,
         }, context, report, { retry: this.retry, maxModelCalls: this.maxModelCalls, deadline: timeout,
-          ...(this.options.modelCalls ? { hooks: this.options.modelCalls } : {}), ...(observer ? { checkpoint } : {}), ...(trace ? { trace } : {}) });
+          ...(this.options.modelCalls ? { hooks: this.options.modelCalls } : {}), ...(observer ? { checkpoint, singleCall: observer.singleCall } : {}), ...(trace ? { trace } : {}) });
         const { usage } = response;
         if (usage) await timeout.run(() => this.usage.record(usage, context));
         if (!Array.isArray(response.content)) throw new RuntimeError("provider content must be an array", "invalid_provider_content");

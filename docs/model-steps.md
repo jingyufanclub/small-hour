@@ -44,6 +44,8 @@ Each write uses its own short transaction. The progress guard checks a new or re
 
 The optional guard on `run` and `recover` receives `assertActive("progress")` for bookkeeping, including the pre-admission checkpoint. Check worker ownership there. At dispatch, tool execution and final acceptance, `assertActive()` can also enforce application permission. [Tasks](tasks.md) handle this split automatically. Completed replay skips the guard.
 
+With single-call progress the runtime checks ownership and permission immediately before calling the provider. If trace content capture is enabled, it also checks before exporting the request. A metadata trace can describe an attempted request even if dispatch stops. Providers that wait before sending must recheck any required permission after that wait.
+
 After cancellation, one synchronous save may preserve the failure report. Check [spending](spending-records.md) separately: a saved result does not prove complete accounting.
 
 See [timestamps](storage-schema.md#lifecycle-timestamps) and [storage upgrades](releases.md#0100) before changing deployed versions.
