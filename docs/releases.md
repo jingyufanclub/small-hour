@@ -1,16 +1,20 @@
 # Install and upgrade
 
-Requires Node.js 26.10+ with ESM imports. Install the built [0.21.2 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.21.2):
+Requires Node.js 26.10+ with ESM imports. Install the built [0.22.0 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.22.0):
 
 ```sh
-npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.21.2/small-hour-0.21.2.tgz
+npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.22.0/small-hour-0.22.0.tgz
 ```
 
 Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Releases include `SHA256SUMS`.
 
 Artifacts include JavaScript and TypeScript declarations. Public npm publication is not configured. Source installs require `nvm use`, `npm ci`, and `npm run build` at a pinned commit.
 
-## Model step setup on this branch
+## From 0.21.2
+
+No storage change is required. Workers can opt into [reusing a claim between steps](tasks.md) and the application can [save source references with a spending decision](model-spending.md). Upgrade the library before using either option. Older builds ignore these options.
+
+## Model step setup
 
 Before starting workers, run `SqliteModelStepStore.initialize()` or initialize the task runner with its model steps registered. This installs two SQLite triggers, including on existing tables. They reject edits to the request and leave the original row in place on duplicate insert. The store checks any repeated request against that row. No rows need conversion. Keep deletion and maintenance outside active workflows. Previous readers can use the same records.
 
