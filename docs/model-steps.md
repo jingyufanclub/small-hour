@@ -42,7 +42,7 @@ For eligible tool-free work, see [explicit recovery](model-recovery.md). A faile
 
 Each write uses its own short transaction. The progress guard checks a new or recovered attempt inside its start transaction and checks again after context loading, before admission. Only the creator runs new work. An outer transaction prevents execution.
 
-The optional guard on `run` and `recover` receives `assertActive("progress")` for bookkeeping, including the pre-admission checkpoint. Check worker ownership there. At dispatch, tool execution and final acceptance, `assertActive()` can also enforce application permission. [Tasks](tasks.md) handle this split automatically. Completed replay skips the guard.
+The optional guard on `run` and `recover` receives `assertActive("progress")` for bookkeeping, including the pre-admission checkpoint. Check worker ownership there. At dispatch, tool execution and final acceptance, `assertActive()` can also enforce application permission. A [task](tasks.md) using single-call progress checks the claim at spending-hook entry after the call ID is saved. Without a spending hook, the next check is at dispatch. Completed replay skips the guard.
 
 With single-call progress the runtime checks ownership and permission immediately before calling the provider. If trace content capture is enabled, it also checks before exporting the request. A metadata trace can describe an attempted request even if dispatch stops. Providers that wait before sending must recheck any required permission after that wait.
 

@@ -49,7 +49,12 @@ export async function completeModelCall(
         if (options.hooks?.admit) {
           try {
             const { signal: _, trace: __, ...body } = request;
-            admitted = await deadline.run(() => options.hooks!.admit!(callContext, body));
+            admitted = await deadline.run(async () => {
+              const pending = options.singleCall?.beforeAdmission?.();
+              if (pending !== undefined) await pending;
+              deadline.check();
+              return options.hooks!.admit!(callContext, body);
+            });
           }
           catch (error) {
             deadline.check();

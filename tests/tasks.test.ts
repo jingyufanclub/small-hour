@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EmptyMemorySource, SmallHourRuntime, StaticPersonaSource, ToolRegistry, type ModelProvider } from "../src/index.js";
-import { SqliteModelCallStore, SqliteTaskRunner, type TaskContext, type TaskWorkflow } from "../src/durable/sqlite.js";
+import { SqliteModelCallStore, SqliteTaskRunner, type TaskContext, type TaskPermission, type TaskWorkflow } from "../src/durable/sqlite.js";
 import { workerWorkflow, workerTask } from "./fixtures/task-workflow.js";
 
 const task = { scope: "account:a", id: "job-1", kind: "select-and-save", version: "1", input: { ids: ["item-7", "item-2"] } };
@@ -315,14 +315,18 @@ test("claim takeover during a model call never starts another call or lets the s
 test("revocation at admission records the unused call and releases its reservation before dispatch", async t => {
   const f = fixture(t);
   let calls = 0;
-  const definition = workflow([{ id: "model", kind: "model", prepare: () => ({
+  const permission = (): TaskPermission => app.db.prepare("SELECT allowed FROM permission").get()?.allowed === 1
+    ? { status: "allow" } : { status: "rejected", reason: "permission_revoked" };
+  const admitted = t.mock.fn(permission);
+  const definition = workflow([{ id: "model", kind: "model",
+    recovery: { sideEffectFree: true, progress: "single-call", maxAttempts: 1, maxModelCalls: 1 },
+    authorizeAdmission: admitted, prepare: () => ({
     runtime: new SmallHourRuntime({
-      persona: new StaticPersonaSource("Use supplied facts."), memory: new EmptyMemorySource(),
+      persona: new StaticPersonaSource("Use supplied facts."), memory: new EmptyMemorySource(), maxModelCalls: 1,
       provider: { name: "fixture", async complete() { calls++; throw new Error("unexpected dispatch"); } },
       modelCalls: spend.hooks({ quote: () => ({ scope: "shared", limit: 10, amount: 10, pricing: {} }), charge: () => 3 }),
     }), input: { agentId: "a", input: "select", allowedTools: [] },
-  }) }, save()], { authorize: () => app.db.prepare("SELECT allowed FROM permission").get()?.allowed === 1
-    ? { status: "allow" } : { status: "rejected", reason: "permission_revoked" } });
+  }) }, save()], { authorize: permission });
   const app = f.open([definition]), spend = new SqliteModelCallStore(app.db);
   spend.initialize();
   app.db.exec("CREATE TRIGGER revoke AFTER INSERT ON model_calls BEGIN UPDATE permission SET allowed = 0; END");
@@ -335,6 +339,7 @@ test("revocation at admission records the unused call and releases its reservati
   const call = result.steps[0]?.model?.report.modelCalls[0];
   assert.ok(call);
   assert.equal(call.status, "not_started");
+  assert.equal(admitted.mock.callCount(), 1);
   assert.equal(calls, 0);
   app.close();
   const reopened = f.open([definition]), saved = new SqliteModelCallStore(reopened.db);
