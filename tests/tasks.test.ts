@@ -315,18 +315,26 @@ test("claim takeover during a model call never starts another call or lets the s
 test("revocation at admission records the unused call and releases its reservation before dispatch", async t => {
   const f = fixture(t);
   let calls = 0;
-  const permission = (): TaskPermission => app.db.prepare("SELECT allowed FROM permission").get()?.allowed === 1
+  const permission = (): Exclude<TaskPermission, { status: "deferred" }> => app.db.prepare("SELECT allowed FROM permission").get()?.allowed === 1
     ? { status: "allow" } : { status: "rejected", reason: "permission_revoked" };
   const admitted = t.mock.fn(permission);
-  const definition = workflow([{ id: "model", kind: "model",
-    recovery: { sideEffectFree: true, progress: "single-call", maxAttempts: 1, maxModelCalls: 1 },
-    authorizeAdmission: admitted, prepare: () => ({
-    runtime: new SmallHourRuntime({
-      persona: new StaticPersonaSource("Use supplied facts."), memory: new EmptyMemorySource(), maxModelCalls: 1,
-      provider: { name: "fixture", async complete() { calls++; throw new Error("unexpected dispatch"); } },
-      modelCalls: spend.hooks({ quote: () => ({ scope: "shared", limit: 10, amount: 10, pricing: {} }), charge: () => 3 }),
-    }), input: { agentId: "a", input: "select", allowedTools: [] },
-  }) }, save()], { authorize: permission });
+  class Model {
+    id = "model";
+    kind = "model" as const;
+    recovery = { sideEffectFree: true, progress: "single-call", maxAttempts: 1, maxModelCalls: 1 } as const;
+    authorizeAdmission(context: TaskContext) {
+      assert.equal(this.id, context.stepId);
+      return admitted();
+    }
+    prepare = () => ({
+      runtime: new SmallHourRuntime({
+        persona: new StaticPersonaSource("Use supplied facts."), memory: new EmptyMemorySource(), maxModelCalls: 1,
+        provider: { name: "fixture", async complete() { calls++; throw new Error("unexpected dispatch"); } },
+        modelCalls: spend.hooks({ quote: () => ({ scope: "shared", limit: 10, amount: 10, pricing: {} }), charge: () => 3 }),
+      }), input: { agentId: "a", input: "select", allowedTools: [] },
+    });
+  }
+  const definition = workflow([new Model(), save()], { authorize: permission });
   const app = f.open([definition]), spend = new SqliteModelCallStore(app.db);
   spend.initialize();
   app.db.exec("CREATE TRIGGER revoke AFTER INSERT ON model_calls BEGIN UPDATE permission SET allowed = 0; END");

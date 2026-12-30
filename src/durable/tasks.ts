@@ -11,8 +11,8 @@ import { initializeTimestamps, readTimestamps, recordTime, type RecordTimestamps
 
 export type TaskStatus = "queued" | "running" | "deferred" | "paused" | "completed" | "cancelled" | "rejected" | "failed" | "uncertain";
 export interface TaskSchedule { concurrencyScope: string; dueAt: number; maxAttempts: number }
-export type TaskPermission = { status: "allow" } | { status: "rejected"; reason: string }
-  | { status: "deferred"; reason: string; dueAt: number };
+type AdmissionPermission = { status: "allow" } | { status: "rejected"; reason: string };
+export type TaskPermission = AdmissionPermission | { status: "deferred"; reason: string; dueAt: number };
 export interface TaskContext {
   task: OperationRequest;
   stepId: string;
@@ -23,7 +23,7 @@ export interface TaskContext {
 export type TaskStep<Database> = { id: string } & (
   | { kind: "local"; execute(database: Database, context: TaskContext): unknown; parseResult(value: unknown): unknown }
   | { kind: "model"; recovery?: ModelRecoveryContract;
-    authorizeAdmission?(context: TaskContext): TaskPermission;
+    authorizeAdmission?(context: TaskContext): AdmissionPermission;
     prepare(context: TaskContext): { runtime: SmallHourRuntime; input: TurnInput | StructuredTurnInput<unknown> } }
   | { kind: "delivery"; sink: DeliverySink }
 );
@@ -172,21 +172,27 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       const key = canonicalJson([workflow.kind, workflow.version]);
       if (keys.has(key)) throw new TypeError("Repeated workflow version");
       keys.add(key);
-      for (const step of workflow.steps) {
-        if (step.kind === "model" && step.authorizeAdmission !== undefined &&
-          (step.recovery?.progress !== "single-call" || typeof step.authorizeAdmission !== "function" || types.isAsyncFunction(step.authorizeAdmission))) {
-          throw new TypeError("Admission authorization requires a synchronous policy and single-call progress.");
-        }
-      }
       const callbacks = [workflow.authorize, ...(workflow.retry ? [workflow.retry] : []),
         ...workflow.steps.flatMap<unknown>(step => step.kind === "local" ? [step.execute, step.parseResult] : step.kind === "model" ? [step.prepare] : [])];
       if (callbacks.some(callback => typeof callback !== "function" || types.isAsyncFunction(callback))) throw new TypeError("Task definitions require synchronous callbacks");
       for (const step of workflow.steps) if (step.kind === "delivery" && (typeof step.sink.send !== "function"
         || (step.sink.reconcile !== undefined && typeof step.sink.reconcile !== "function") || workflow.retry)) throw new TypeError("Delivery retries require sink evidence");
-      return { ...workflow, steps: workflow.steps.map(step => step.kind === "delivery" ? { ...step, sink: {
-        idempotency: step.sink.idempotency, send: step.sink.send.bind(step.sink),
-        ...(step.sink.reconcile && { reconcile: step.sink.reconcile.bind(step.sink) }),
-      } } : step.kind === "model" && step.recovery !== undefined ? { ...step, recovery: readModelRecoveryContract(step.recovery) } : { ...step }) };
+      const steps = workflow.steps.map(step => {
+        if (step.kind === "delivery") return { ...step, sink: {
+          idempotency: step.sink.idempotency, send: step.sink.send.bind(step.sink),
+          ...(step.sink.reconcile && { reconcile: step.sink.reconcile.bind(step.sink) }),
+        } };
+        if (step.kind === "local") return { ...step };
+        const { id, kind, prepare, recovery, authorizeAdmission } = step;
+        if (authorizeAdmission !== undefined && (recovery?.progress !== "single-call"
+          || typeof authorizeAdmission !== "function" || types.isAsyncFunction(authorizeAdmission))) {
+          throw new TypeError("Admission authorization requires a synchronous policy and single-call progress.");
+        }
+        return { id, kind, prepare: prepare.bind(step),
+          ...(recovery !== undefined && { recovery: readModelRecoveryContract(recovery) }),
+          ...(authorizeAdmission && { authorizeAdmission: authorizeAdmission.bind(step) }) };
+      });
+      return { ...workflow, steps };
     });
     this.operations = new SqliteOperationStore(database, { now: this.now }); this.models = new SqliteModelStepStore(database, { now: this.now });
     this.deliveries = new DeliveryLedger(database, { now: this.now });
@@ -409,7 +415,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       if (options.signal?.aborted) stop({ status: "deferred", dueAt: this.time(), reason: "worker_aborted" });
       const permission = sync(admission ? admission(context()) : workflow.authorize(context()));
       if (permission.status !== "allow") {
-        if (permission.status !== "deferred" && permission.status !== "rejected") throw new TypeError("Invalid task permission");
+        if (permission.status !== "rejected" && (admission || permission.status !== "deferred")) throw new TypeError("Invalid task permission");
         nonempty(permission.reason);
         if (permission.status === "deferred") integer(permission.dueAt);
         stop(permission);

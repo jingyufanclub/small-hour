@@ -59,7 +59,7 @@ A task must be claimed before its steps can start. The first claim starts with e
 
 The application authorizes each new model step before preparation, each provider send or tool execution, and acceptance of the result. Progress and accounting check worker ownership and cancellation independently.
 
-The spending hook decides whether to reserve funds. For a task using single-call progress, the runner checks the claim at the entrance to the hook. A model step can supply a synchronous `authorizeAdmission(context)` returning a task permission. Use it for an application rule that must hold before reserving. The runner checks ownership after that rule and calls the hook without yielding. A hook that waits must recheck after its own wait.
+The spending hook decides whether to reserve funds. For a task using single-call progress, the runner checks the claim at the entrance to the hook. A model step can supply a synchronous `authorizeAdmission(context)` for a rule that must hold before reserving. It runs only when the runtime has a spending hook. Return `allow` or `rejected`. Defer in the workflow before preparation, while no call ID has been allocated. The runner checks ownership after that rule and calls the hook without yielding. A hook that waits must recheck after its own wait.
 
 With this policy, fresh model preparation checks application permission and the known expiry. A concurrent cancellation can overlap pure preparation. The attempt cannot commit its first write without verifying the live claim and cancellation inside the transaction. Explicit recovery and replay retain the earlier live check.
 
