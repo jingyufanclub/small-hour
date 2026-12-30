@@ -82,7 +82,9 @@ type StoredTask = Omit<TaskState, "steps" | "claim"> & { plan: Plan; token: stri
 type Key = Pick<OperationRequest, "scope" | "id">;
 type ModelRecovery = ModelStepRecoveryDecision & { stepId: string };
 type ClaimSelection = { key?: Key; recovery?: never } | { key: Key; recovery: ModelRecovery | "delivery" };
-type ClaimResult = { task: StoredTask; unresolvedModel: boolean; firstModelAttempt?: string | undefined; newLocal?: boolean };
+type ClaimResult = { task: StoredTask; unresolvedModel: boolean; started: Map<string, string | undefined> };
+
+const activeClaim = "scope = ? AND id = ? AND format_version = 2 AND status = 'running' AND token = ? AND lease_until > ?";
 
 function nonempty(value: unknown): asserts value is string {
   if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected a nonempty string");
@@ -361,7 +363,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     return this.executeClaimed(claimed, options);
   }
 
-  private async executeClaimed({ task: claimed, unresolvedModel, firstModelAttempt, newLocal }: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
+  private async executeClaimed({ task: claimed, unresolvedModel, started }: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
     if (claimed.status !== "running") return this.inspect(claimed);
     if (!recovery && unresolvedModel) {
       return this.finish(claimed, "uncertain", "model_step_unresolved");
@@ -380,17 +382,19 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       const { cancellationReason } = this.fenced(claimed);
       if (cancellationReason) stop({ status: "cancelled", reason: cancellationReason });
     };
+    const authorize = () => {
+      if (options.signal?.aborted) stop({ status: "deferred", dueAt: this.time(), reason: "worker_aborted" });
+      const permission = sync(workflow.authorize(context()));
+      if (permission.status !== "allow") {
+        if (permission.status !== "deferred" && permission.status !== "rejected") throw new TypeError("Invalid task permission");
+        nonempty(permission.reason);
+        if (permission.status === "deferred") integer(permission.dueAt);
+        stop(permission);
+      }
+    };
     const assertActive = () => {
-      try {
-        if (options.signal?.aborted) stop({ status: "deferred", dueAt: this.time(), reason: "worker_aborted" });
-        const permission = sync(workflow.authorize(context()));
-        if (permission.status !== "allow") {
-          if (permission.status !== "deferred" && permission.status !== "rejected") throw new TypeError("Invalid task permission");
-          nonempty(permission.reason);
-          if (permission.status === "deferred") integer(permission.dueAt);
-          stop(permission);
-        }
-      } finally {
+      try { authorize(); }
+      finally {
         // Claim loss and cancellation take precedence even when the synchronous policy fails.
         checkClaim();
       }
@@ -401,21 +405,22 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       stepId = step.id;
       const request = operation(claimed, step);
       let localAttempt = false;
-      const previousAttempt = step === first ? firstModelAttempt
-        : step.kind === "model" ? this.models.inspect(request)?.attemptId : undefined;
+      const previousAttempt = started.get(step.id);
       try {
         let result: unknown;
         if (step.kind === "local") {
-          const fresh = step === first && newLocal;
-          if (!fresh) checkClaim();
-          const existing = fresh ? undefined : this.operations.find(request, step.parseResult);
+          const replay = started.has(step.id);
+          if (replay) checkClaim();
+          const existing = replay ? this.operations.find(request, step.parseResult) : undefined;
           if (existing) result = existing.result;
           else {
             localAttempt = true;
             const receipt = this.transaction(() => {
               assertActive();
               const saved = this.operations.commit(request, { execute: db => sync(step.execute(db, context())), parseResult: step.parseResult });
-              assertActive();
+              // BEGIN IMMEDIATE excludes other claim writers, but local work can change permission or outlast the lease.
+              authorize();
+              this.checkLease(claimed.leaseUntil);
               return saved.receipt;
             });
             localAttempt = false;
@@ -522,7 +527,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     const context = { idempotencyKey: deliveryKey(task), ...(signal && { signal }), assertActive };
     try {
       if (acceptedDelivery(state) || state.status === "rejected") return finish();
-      assertActive();
+      if (state.status !== "queued") assertActive();
       if (state.status === "deferred" && state.dueAt > this.time()) return finish();
       if (state.status === "uncertain") {
         if (conflictingDeliveryReceipts(state.attempts)) return finish();
@@ -588,7 +593,13 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (!step.model.recovery) throw new TaskError("invalid_request", "This model step did not opt in to recovery.");
         if (step.model.checkpoint !== recovery.checkpoint) throw new TaskError("task_changed", "Model recovery requires the current inspected checkpoint.");
       }
-      const unresolvedModel = snapshot.steps.some(step => step.kind === "model" && step.status === "unresolved");
+      const started = new Map<string, string | undefined>();
+      let unresolvedModel = false;
+      for (const step of snapshot.steps) {
+        if (step.status === "not_started") break;
+        started.set(step.id, step.model?.attemptId);
+        if (step.kind === "model" && step.status === "unresolved") unresolvedModel = true;
+      }
       if (task.attempts - task.admissionPauses >= task.maxAttempts) {
         const delivery = snapshot.steps[0]?.delivery;
         const delivered = delivery && acceptedDelivery(delivery);
@@ -599,15 +610,14 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
             .run(status, reason, recordTime(this.now, task.updatedAt), task.scope, task.id));
         }
-        return { task: this.required(task), unresolvedModel };
+        return { task: this.required(task), unresolvedModel, started };
       }
       const leaseUntil = now + this.leaseMs; integer(leaseUntil);
       const token = randomUUID(), updatedAt = recordTime(this.now, task.updatedAt);
       this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = 'running', token = ?, worker_id = ?, lease_until = ?, attempts = attempts + 1, reason = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
         .run(token, this.workerId, leaseUntil, updatedAt, task.scope, task.id));
       return { task: { ...task, status: "running" as const, token, workerId: this.workerId, leaseUntil,
-        attempts: task.attempts + 1, reason: null, updatedAt }, unresolvedModel,
-        firstModelAttempt: snapshot.steps[0]?.model?.attemptId, newLocal: snapshot.steps[0]?.kind === "local" && snapshot.steps[0].status === "not_started" };
+        attempts: task.attempts + 1, reason: null, updatedAt }, unresolvedModel, started };
     });
   }
 
@@ -618,18 +628,21 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     let current;
     try { current = claimState(row); }
     catch (cause) { throw new TaskError("invalid_task", "The saved task failed validation.", { cause }); }
-    if (current.status !== "running" || current.token !== task.token || current.leaseUntil! <= this.time()) {
-      throw new TaskError("claim_lost", "This worker no longer owns the task.");
-    }
+    if (current.status !== "running" || current.token !== task.token) throw new TaskError("claim_lost", "This worker no longer owns the task.");
+    this.checkLease(current.leaseUntil);
     return current;
   }
+  private checkLease(leaseUntil: number | null): void {
+    if (leaseUntil === null || leaseUntil <= this.time()) throw new TaskError("claim_lost", "This worker no longer owns the task.");
+  }
   private renew(task: StoredTask): void {
-    this.transaction(() => {
-      const current = this.fenced(task);
-      const expires = this.time() + this.leaseMs; integer(expires);
-      if (expires === current.leaseUntil) return;
-      this.changed(this.database.prepare("UPDATE small_hour_tasks SET lease_until = ?, updated_at = ? WHERE scope = ? AND id = ? AND token = ?")
-        .run(expires, recordTime(this.now, current.updatedAt), task.scope, task.id, task.token));
+    if (this.time() + this.leaseMs === task.leaseUntil) return;
+    task.leaseUntil = this.transaction(() => {
+      const now = this.time(), expires = now + this.leaseMs; integer(expires);
+      this.changed(this.database.prepare(`UPDATE small_hour_tasks SET lease_until = ?, updated_at = max(coalesce(updated_at, 0), ?)
+        WHERE ${activeClaim}`)
+        .run(expires, now, task.scope, task.id, task.token, now));
+      return expires;
     });
   }
   private pauseAdmission(task: StoredTask, request: OperationRequest, checkpoint: string): TaskState {
@@ -653,7 +666,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         status = CASE WHEN cancellation_reason IS NOT NULL AND ? <> 'uncertain' THEN 'cancelled' ELSE ? END,
         reason = CASE WHEN ? = 'uncertain' THEN ? ELSE coalesce(cancellation_reason, ?) END,
         due_at = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = max(coalesce(updated_at, 0), ?)
-        WHERE scope = ? AND id = ? AND format_version = 2 AND status = 'running' AND token = ? AND lease_until > ?
+        WHERE ${activeClaim}
         RETURNING status, reason, cancellation_reason AS cancellationReason, updated_at AS updatedAt`)
         .get(status, status, status, reason, reason, dueAt, now, task.scope, task.id, task.token, now) as
           Pick<StoredTask, "status" | "reason" | "cancellationReason" | "updatedAt"> | undefined;

@@ -323,7 +323,6 @@ export class SqliteModelStepStore {
         || callCount(state.attempts, state.recovery) >= state.recovery.maxModelCalls) {
         throw new ModelStepError("recovery_limit", "The model step has exhausted its recovery allowance.", { state });
       }
-      assertActive("progress");
       const archived: ArchivedAttempt = state.status === "failed"
         ? { attemptId: state.attemptId, status: "failed", errorCode: state.errorCode, report: state.report, recovery: approved }
         : { attemptId: state.attemptId, status: "superseded", report: state.report, recovery: approved };
@@ -337,6 +336,7 @@ export class SqliteModelStepStore {
         WHERE scope = ? AND id = ? AND attempt_id = ? AND status <> 'completed'`)
         .run(attemptId, reportJson, updatedAt, checked.scope, checked.id, state.attemptId);
       if (Number(changed.changes) !== 1) throw new ModelStepError("step_changed", "The recovery attempt was not recorded.");
+      assertActive("progress");
       // A superseded worker can still report usage. Failed attempts have already stopped.
       const previous = attempts.some(a => a.status === "superseded") ? undefined : { archived: attempts, reportJson, updatedAt };
       return { replayed: false as const, previous, state: { attemptId, report, status: "started" as const,
@@ -357,7 +357,6 @@ export class SqliteModelStepStore {
     assertActive: ModelStepGuard["assertActive"], previous?: Progress): Promise<ModelStepResult<SavedTurn>> {
     let lastReport = state.report;
     try {
-      assertActive("progress");
       const invoke = { ...selected, turnId: state.report.turnId };
       const current = state.recovery?.progress === "single-call"
         ? this.database.prepare(`SELECT 1 FROM small_hour_model_steps WHERE ${runningAttempt}`) : undefined;
