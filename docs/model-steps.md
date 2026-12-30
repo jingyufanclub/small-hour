@@ -40,7 +40,7 @@ For eligible tool-free work, see [explicit recovery](model-recovery.md). A faile
 
 ## Transactions and cancellation
 
-Each write uses its own short transaction. Only the creator runs new work. An outer transaction prevents execution.
+Each write uses its own short transaction. The progress guard checks a new or recovered attempt inside its start transaction and checks again after context loading, before admission. Only the creator runs new work. An outer transaction prevents execution.
 
 The optional guard on `run` and `recover` receives `assertActive("progress")` for bookkeeping, including the pre-admission checkpoint. Check worker ownership there. At dispatch, tool execution and final acceptance, `assertActive()` can also enforce application permission. [Tasks](tasks.md) handle this split automatically. Completed replay skips the guard.
 
