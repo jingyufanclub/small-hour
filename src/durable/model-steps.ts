@@ -71,7 +71,7 @@ export class TaskModelRun implements ModelStepOptions {
   recovery?: ModelRecoveryContract;
   completed?: Extract<ModelStepState, { status: "completed" }>;
 
-  constructor(readonly assertActive: ModelStepGuard["assertActive"], recovery?: ModelRecoveryContract) {
+  constructor(readonly assertActive: ModelStepGuard["assertActive"], readonly beforeAdmission: () => void, recovery?: ModelRecoveryContract) {
     if (recovery) this.recovery = recovery;
   }
 }
@@ -319,7 +319,8 @@ export class SqliteModelStepStore {
         previous: { archived: [], reportJson: storedReport, updatedAt: createdAt } };
     });
     if (!started.previous) return this.replay(started.state, selected);
-    const saved = await this.execute(checked, runtime, selected, started.state, assertActive, started.previous);
+    const saved = await this.execute(checked, runtime, selected, started.state, assertActive, started.previous,
+      options instanceof TaskModelRun ? options.beforeAdmission : undefined);
     if (options instanceof TaskModelRun && saved.result.status !== "rejected") {
       const { attemptId, createdAt, updatedAt, result } = saved;
       const report = structuredClone(reportValue(result));
@@ -367,7 +368,8 @@ export class SqliteModelStepStore {
         createdAt: state.createdAt, updatedAt, recovery: state.recovery } };
     });
     if (started.replayed) return this.replay(started.state, selected);
-    return this.execute(checked, runtime, selected, started.state, assertActive, started.previous);
+    return this.execute(checked, runtime, selected, started.state, assertActive, started.previous,
+      guard instanceof TaskModelRun ? guard.beforeAdmission : undefined);
   }
 
   private replay(state: ModelStepState, input: AnyInput): ModelStepResult<SavedTurn> {
@@ -378,14 +380,14 @@ export class SqliteModelStepStore {
   }
 
   private async execute(checked: CheckedRequest, runtime: SmallHourRuntime, selected: AnyInput, state: ActiveStep,
-    assertActive: ModelStepGuard["assertActive"], previous?: Progress): Promise<ModelStepResult<SavedTurn>> {
+    assertActive: ModelStepGuard["assertActive"], previous?: Progress, beforeAdmission?: () => void): Promise<ModelStepResult<SavedTurn>> {
     let lastReport = state.report;
     try {
       const invoke = { ...selected, turnId: state.report.turnId };
       const current = state.recovery?.progress === "single-call"
         ? this.database.prepare(`SELECT 1 FROM small_hour_model_steps WHERE ${runningAttempt}`) : undefined;
       const observer = {
-        ...(current && { singleCall: { assertActive(phase?: "progress") {
+        ...(current && { singleCall: { ...(beforeAdmission && { beforeAdmission }), assertActive(phase?: "progress") {
           if (!current.get(checked.scope, checked.id, state.attemptId)) {
             throw new ModelStepError("step_changed", "The model step is no longer the active attempt.");
           }
@@ -394,7 +396,8 @@ export class SqliteModelStepStore {
         checkpoint: (report: TurnReport, phase?: "progress") => {
           lastReport = report;
           this.update(checked, state, report, { status: "started" }, previous);
-          assertActive(phase);
+          // The single-call runner checks the live claim when the spending hook actually runs.
+          if (!current || !beforeAdmission) assertActive(phase);
         },
       };
       const result = invoke.structuredOutput

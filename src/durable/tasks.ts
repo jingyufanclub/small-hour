@@ -11,8 +11,8 @@ import { initializeTimestamps, readTimestamps, recordTime, type RecordTimestamps
 
 export type TaskStatus = "queued" | "running" | "deferred" | "paused" | "completed" | "cancelled" | "rejected" | "failed" | "uncertain";
 export interface TaskSchedule { concurrencyScope: string; dueAt: number; maxAttempts: number }
-export type TaskPermission = { status: "allow" } | { status: "rejected"; reason: string }
-  | { status: "deferred"; reason: string; dueAt: number };
+type AdmissionPermission = { status: "allow" } | { status: "rejected"; reason: string };
+export type TaskPermission = AdmissionPermission | { status: "deferred"; reason: string; dueAt: number };
 export interface TaskContext {
   task: OperationRequest;
   stepId: string;
@@ -23,6 +23,7 @@ export interface TaskContext {
 export type TaskStep<Database> = { id: string } & (
   | { kind: "local"; execute(database: Database, context: TaskContext): unknown; parseResult(value: unknown): unknown }
   | { kind: "model"; recovery?: ModelRecoveryContract;
+    authorizeAdmission?(context: TaskContext): AdmissionPermission;
     prepare(context: TaskContext): { runtime: SmallHourRuntime; input: TurnInput | StructuredTurnInput<unknown> } }
   | { kind: "delivery"; sink: DeliverySink }
 );
@@ -176,10 +177,22 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       if (callbacks.some(callback => typeof callback !== "function" || types.isAsyncFunction(callback))) throw new TypeError("Task definitions require synchronous callbacks");
       for (const step of workflow.steps) if (step.kind === "delivery" && (typeof step.sink.send !== "function"
         || (step.sink.reconcile !== undefined && typeof step.sink.reconcile !== "function") || workflow.retry)) throw new TypeError("Delivery retries require sink evidence");
-      return { ...workflow, steps: workflow.steps.map(step => step.kind === "delivery" ? { ...step, sink: {
-        idempotency: step.sink.idempotency, send: step.sink.send.bind(step.sink),
-        ...(step.sink.reconcile && { reconcile: step.sink.reconcile.bind(step.sink) }),
-      } } : step.kind === "model" && step.recovery !== undefined ? { ...step, recovery: readModelRecoveryContract(step.recovery) } : { ...step }) };
+      const steps = workflow.steps.map(step => {
+        if (step.kind === "delivery") return { ...step, sink: {
+          idempotency: step.sink.idempotency, send: step.sink.send.bind(step.sink),
+          ...(step.sink.reconcile && { reconcile: step.sink.reconcile.bind(step.sink) }),
+        } };
+        if (step.kind === "local") return { ...step };
+        const { id, kind, prepare, recovery, authorizeAdmission } = step;
+        if (authorizeAdmission !== undefined && (recovery?.progress !== "single-call"
+          || typeof authorizeAdmission !== "function" || types.isAsyncFunction(authorizeAdmission))) {
+          throw new TypeError("Admission authorization requires a synchronous policy and single-call progress.");
+        }
+        return { id, kind, prepare: prepare.bind(step),
+          ...(recovery !== undefined && { recovery: readModelRecoveryContract(recovery) }),
+          ...(authorizeAdmission && { authorizeAdmission: authorizeAdmission.bind(step) }) };
+      });
+      return { ...workflow, steps };
     });
     this.operations = new SqliteOperationStore(database, { now: this.now }); this.models = new SqliteModelStepStore(database, { now: this.now });
     this.deliveries = new DeliveryLedger(database, { now: this.now });
@@ -398,23 +411,24 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       const { cancellationReason } = this.fenced(claimed);
       if (cancellationReason) stop({ status: "cancelled", reason: cancellationReason });
     };
-    const authorize = () => {
+    const authorize = (admission?: (context: TaskContext) => TaskPermission) => {
       if (options.signal?.aborted) stop({ status: "deferred", dueAt: this.time(), reason: "worker_aborted" });
-      const permission = sync(workflow.authorize(context()));
+      const permission = sync(admission ? admission(context()) : workflow.authorize(context()));
       if (permission.status !== "allow") {
-        if (permission.status !== "deferred" && permission.status !== "rejected") throw new TypeError("Invalid task permission");
+        if (permission.status !== "rejected" && (admission || permission.status !== "deferred")) throw new TypeError("Invalid task permission");
         nonempty(permission.reason);
         if (permission.status === "deferred") integer(permission.dueAt);
         stop(permission);
       }
     };
-    const assertActive = () => {
-      try { authorize(); }
+    const checkPermission = (admission?: (context: TaskContext) => TaskPermission) => {
+      try { authorize(admission); }
       finally {
         // Claim loss and cancellation take precedence even when the synchronous policy fails.
         checkClaim();
       }
     };
+    const assertActive = () => checkPermission();
     if (first.kind === "delivery") return this.dispatchDelivery(claimed, first.sink, assertActive, options.signal);
     for (const step of workflow.steps) {
       if (step.kind === "delivery") throw new TaskError("invalid_task", "Unexpected delivery step");
@@ -450,11 +464,17 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         } else {
           const recovering = recovery?.stepId === step.id;
           if (previousAttempt && !recovering) checkClaim();
-          else assertActive();
+          else if (recovering || !step.authorizeAdmission) assertActive();
+          else {
+            // Preparation has no effects. The attempt's first write checks the live claim inside its transaction.
+            authorize();
+            this.checkLease(claimed.leaseUntil);
+          }
           const prepared = sync(step.prepare(context()));
           const signal = options.signal && prepared.input.signal ? AbortSignal.any([options.signal, prepared.input.signal]) : options.signal ?? prepared.input.signal;
           const input = signal ? { ...prepared.input, signal } : prepared.input;
-          const guard = new TaskModelRun(phase => phase === "progress" ? checkClaim() : assertActive(), step.recovery);
+          const guard = new TaskModelRun(phase => phase === "progress" ? checkClaim() : assertActive(),
+            step.authorizeAdmission ? () => checkPermission(step.authorizeAdmission) : checkClaim, step.recovery);
           let saved;
           if (recovery && recovering) {
             const { stepId: _stepId, ...decision } = recovery;
@@ -475,8 +495,10 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (step !== workflow.steps.at(-1)) this.renew(claimed);
       } catch (error) {
         if (error instanceof TaskError && error.code === "rollback_failed") throw error;
-        this.fenced(claimed);
-        if (error instanceof TaskStopped) stopped = error;
+        const { cancellationReason } = this.fenced(claimed);
+        if (cancellationReason && step.kind === "model" && step.authorizeAdmission) {
+          stopped = new TaskStopped({ status: "cancelled", reason: cancellationReason });
+        } else if (error instanceof TaskStopped) stopped = error;
         const model = step.kind === "model" ? this.models.inspect(request) : undefined;
         if (model && model.attemptId !== previousAttempt && isAdmissionPause(model)) {
           return { ...this.pauseAdmission(claimed, request, model.checkpoint), error };

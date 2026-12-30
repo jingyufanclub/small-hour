@@ -1,14 +1,18 @@
 # Install and upgrade
 
-Requires Node.js 26.10+ with ESM imports. Install the built [0.22.0 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.22.0):
+Requires Node.js 26.10+ with ESM imports. Install the built [0.23.0 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.23.0):
 
 ```sh
-npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.22.0/small-hour-0.22.0.tgz
+npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.23.0/small-hour-0.23.0.tgz
 ```
 
 Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Releases include `SHA256SUMS`.
 
 Artifacts include JavaScript and TypeScript declarations. Public npm publication is not configured. Source installs require `nvm use`, `npm ci`, and `npm run build` at a pinned commit.
+
+## From 0.22.0
+
+Single-call tasks check the worker immediately before the spending hook runs. A model step can [supply an admission policy](tasks.md#run-work) alongside that check. Upgrade the worker before relying on the policy. Older workers ignore it. No storage change is required.
 
 ## From 0.21.2
 
