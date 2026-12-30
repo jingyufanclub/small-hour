@@ -82,6 +82,7 @@ type StoredTask = Omit<TaskState, "steps" | "claim"> & { plan: Plan; token: stri
 type Key = Pick<OperationRequest, "scope" | "id">;
 type ModelRecovery = ModelStepRecoveryDecision & { stepId: string };
 type ClaimSelection = { key?: Key; recovery?: never } | { key: Key; recovery: ModelRecovery | "delivery" };
+type LocalReceipts = ReadonlyMap<string, OperationReceipt<unknown>>;
 type ClaimResult = { task: StoredTask; unresolvedModel: boolean; started: Map<string, string | undefined> };
 
 const activeClaim = "scope = ? AND id = ? AND format_version = 2 AND status = 'running' AND token = ? AND lease_until > ?";
@@ -243,14 +244,19 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
   }
 
   inspect(key: Key): TaskState | undefined {
-    this.database.exec("SAVEPOINT small_hour_task_inspect");
-    try {
+    return this.withReadSnapshot(() => {
       const task = this.read(key);
       return task && this.snapshot(task);
-    } finally { this.database.exec("RELEASE SAVEPOINT small_hour_task_inspect"); }
+    });
   }
 
-  private snapshot(task: StoredTask, local?: OperationReceipt<unknown>): TaskState {
+  private withReadSnapshot<T>(read: () => T): T {
+    this.database.exec("SAVEPOINT small_hour_task_inspect");
+    try { return read(); }
+    finally { this.database.exec("RELEASE SAVEPOINT small_hour_task_inspect"); }
+  }
+
+  private snapshot(task: StoredTask, receipts?: LocalReceipts): TaskState {
     const { plan, token, workerId, scheduleJson: _schedule, ...state } = task;
     const steps: TaskStepState[] = plan.map(step => {
       const request = step.kind === "delivery" ? identity(task) : operation(task, step);
@@ -268,7 +274,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
           : { id: step.id, kind: "delivery", request, delivery, status: delivery.attempts.length ? "unresolved" : "not_started" };
       }
       if (step.kind === "local") {
-        const receipt = local?.id === step.id ? local : this.operations.find(request, value => value);
+        const receipt = receipts?.get(step.id) ?? this.operations.find(request, value => value);
         return receipt ? { id: step.id, kind: "local", request, status: "completed", result: receipt.result, receipt }
           : { id: step.id, kind: "local", request, status: "not_started" };
       }
@@ -370,7 +376,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     }
     const workflow = this.definition(claimed);
     const results = new Map<string, unknown>();
-    let singleReceipt: OperationReceipt<unknown> | undefined;
+    const receipts = new Map<string, OperationReceipt<unknown>>();
     const first = workflow.steps[0];
     if (!first) throw new TaskError("invalid_task", "A workflow requires ordered steps.");
     let stepId = first.id, stopped: TaskStopped | undefined;
@@ -411,22 +417,26 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (step.kind === "local") {
           const replay = started.has(step.id);
           if (replay) checkClaim();
-          const existing = replay ? this.operations.find(request, step.parseResult) : undefined;
-          if (existing) result = existing.result;
-          else {
+          const parse = step.parseResult;
+          const parseResult = (value: unknown) => {
+            // The parser can retain its argument. Keep the original JSON for later steps and the final receipt.
+            result = value;
+            return parse(structuredClone(value));
+          };
+          let receipt = replay ? this.operations.find(request, parseResult) : undefined;
+          if (!receipt) {
             localAttempt = true;
-            const receipt = this.transaction(() => {
+            receipt = this.transaction(() => {
               assertActive();
-              const saved = this.operations.commit(request, { execute: db => sync(step.execute(db, context())), parseResult: step.parseResult });
+              const saved = this.operations.commit(request, { execute: db => sync(step.execute(db, context())), parseResult });
               // BEGIN IMMEDIATE excludes other claim writers, but local work can change permission or outlast the lease.
               authorize();
               this.checkLease(claimed.leaseUntil);
               return saved.receipt;
             });
             localAttempt = false;
-            result = receipt.result;
-            if (workflow.steps.length === 1) singleReceipt = receipt;
           }
+          receipts.set(step.id, { ...receipt, result });
         } else {
           const recovering = recovery?.stepId === step.id;
           if (previousAttempt && !recovering) checkClaim();
@@ -476,7 +486,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         return { ...this.finish(claimed, "failed", claimed.attempts - claimed.admissionPauses >= claimed.maxAttempts ? "attempt_limit" : "step_failed"), error };
       }
     }
-    return this.finish(claimed, "completed", null, claimed.dueAt, singleReceipt);
+    return this.finish(claimed, "completed", null, claimed.dueAt, receipts);
   }
 
   async retryModel(key: Key, decision: ModelRecovery, options: { signal?: AbortSignal } = {}): Promise<TaskRunResult | undefined> {
@@ -659,7 +669,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     return this.inspect(task)!;
   }
   private finish(task: StoredTask, status: Exclude<TaskStatus, "queued" | "running">, reason: string | null,
-    dueAt = task.dueAt, singleReceipt?: OperationReceipt<unknown>): TaskState {
+    dueAt = task.dueAt, receipts?: LocalReceipts): TaskState {
     const saved = this.transaction(() => {
       const now = this.time();
       const row = this.database.prepare(`UPDATE small_hour_tasks SET
@@ -673,8 +683,10 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       if (!row) throw new TaskError("claim_lost", "This worker no longer owns the task.");
       return row;
     });
-    if (!singleReceipt) return this.inspect(task)!;
-    return this.snapshot({ ...task, ...saved, dueAt, token: null, workerId: null, leaseUntil: null }, singleReceipt);
+    if (!receipts) return this.inspect(task)!;
+    const completed = () => this.snapshot({ ...task, ...saved, dueAt, token: null, workerId: null, leaseUntil: null }, receipts);
+    // Multiple models can receive late attempt evidence. Read them from the same SQLite snapshot.
+    return task.plan.length - receipts.size > 1 ? this.withReadSnapshot(completed) : completed();
   }
   private definition(task: Pick<OperationRequest, "kind" | "version">): TaskWorkflow<Database> {
     const workflow = this.workflows.find(value => value.kind === task.kind && value.version === task.version);
