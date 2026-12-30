@@ -4,7 +4,7 @@ import { dispatchNotStarted, readModelCallStop } from "./model-call-record.js";
 import { withRetry, type RetryPolicy } from "./retry.js";
 import type { TurnTrace } from "./tracing.js";
 import { RuntimeError, type ModelCallContext, type ModelCallHooks, type ModelCallRecord,
-  type ModelCallCompletion, type ModelProvider, type ProviderRequest, type ProviderResponse, type TurnContext, type TurnReport } from "./types.js";
+  type ModelCallCompletion, type ModelProvider, type ProviderRequest, type ProviderResponse, type TurnContext, type TurnObserver, type TurnReport } from "./types.js";
 
 class ProviderFailure extends Error {}
 
@@ -15,7 +15,8 @@ export async function completeModelCall(
   request: ProviderRequest,
   context: TurnContext,
   report: TurnReport,
-  options: { retry: RetryPolicy; maxModelCalls: number; hooks?: ModelCallHooks; deadline: TurnDeadline; checkpoint?: (phase?: CallPhase) => Promise<void>; trace?: TurnTrace },
+  options: { retry: RetryPolicy; maxModelCalls: number; hooks?: ModelCallHooks; deadline: TurnDeadline;
+    singleCall?: TurnObserver["singleCall"]; checkpoint?: (phase?: CallPhase) => Promise<void>; trace?: TurnTrace },
 ): Promise<{ response: ProviderResponse; call: ModelCallRecord }> {
   const { signal } = context;
   const { deadline } = options;
@@ -78,12 +79,13 @@ export async function completeModelCall(
 
         let response: ProviderResponse;
         try {
-          if (options.checkpoint) {
+          // Explicit content capture must not expose the request before authorization.
+          if (options.checkpoint && (!options.singleCall || trace?.capturesContent)) {
             call.status = "unknown";
             try { await options.checkpoint("dispatch"); }
             finally { call.status = "not_started"; }
           }
-          response = await deadline.run(() => {
+          response = await deadline.run(async () => {
             if (span && trace) {
               trace.emit(span, { type: "model.request", format: "runtime" }, () => {
                 const { signal: _, trace: __, ...body } = request;
@@ -92,6 +94,15 @@ export async function completeModelCall(
               deadline.check();
             }
             const observer = span && trace?.provider(span);
+            if (options.singleCall) {
+              try {
+                const pending: unknown = options.singleCall.assertActive();
+                if (pending !== undefined) await pending;
+              } catch (cause) {
+                throw new RuntimeError("turn checkpoint failed", "checkpoint_failed", { cause });
+              }
+              deadline.check();
+            }
             call.status = "unknown";
             return provider.complete(observer ? { ...request, trace: observer } : request);
           });

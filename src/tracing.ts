@@ -140,6 +140,7 @@ export class TurnTrace {
     return { context: traceContext({ traceId: this.root.context.traceId, parentSpanId }),
       startedAt: performance.now(), closed: false };
   }
+  get capturesContent(): boolean { return this.options?.content !== undefined; }
   duration(span: TraceSpan): number { return Math.max(0, performance.now() - span.startedAt); }
   summary(): TraceSummary { return { ...this.root.context, ...this.counts }; }
   close(): void { this.closed = true; }
