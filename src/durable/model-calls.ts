@@ -54,6 +54,7 @@ export interface ModelCallEvidence {
 export type ModelCallAttributes = Record<string, string | number | boolean | null>;
 export interface ModelCallStoreOptions extends DurableClockOptions {
   content?: { maxBytes: number };
+  recordSources?(callId: string): undefined;
   attributes?(identity: Readonly<CallIdentity>): ModelCallAttributes;
   limitAttributes?(exceeded: Readonly<ModelSpendScope & { totalAmount: number; amount: number }>): ModelCallAttributes;
 }
@@ -387,10 +388,14 @@ function initializeBalances(db: SqliteDatabase, rebuild: boolean): void {
 export class SqliteModelCallStore {
   private readonly now: () => number;
   private readonly capture?: { maxBytes: number };
+  private readonly recordSources?: ModelCallStoreOptions["recordSources"];
   private readonly describe?: ModelCallStoreOptions["attributes"];
   private readonly limitAttributes?: ModelCallStoreOptions["limitAttributes"];
   constructor(private readonly database: SqliteDatabase, options: ModelCallStoreOptions = {}) {
     this.now = options.now ?? Date.now;
+    if (options.recordSources !== undefined && (typeof options.recordSources !== "function" || types.isAsyncFunction(options.recordSources)))
+      throw new TypeError("Recording call sources must be synchronous.");
+    this.recordSources = options.recordSources;
     this.describe = options.attributes;
     this.limitAttributes = options.limitAttributes;
     if (options.content) {
@@ -504,6 +509,7 @@ export class SqliteModelCallStore {
             ${requestedScopes(selected)}
             SELECT ?, scope, ?, ? FROM requested`)
             .run(...selected, call.callId, time, time), selected.length);
+          if (this.recordSources) synchronous(this.recordSources(call.callId));
           return admitted;
         });
       },
