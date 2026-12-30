@@ -28,11 +28,11 @@ function fixture(t: TestContext) {
   const path = join(directory, "app.sqlite");
   const connections = new Set<DatabaseSync>();
   let now = 100;
-  const open = (workflows: TaskWorkflow<DatabaseSync>[]) => {
+  const open = (workflows: TaskWorkflow<DatabaseSync>[], options: { minRemainingLeaseMs?: number } = {}) => {
     const db = new DatabaseSync(path);
     db.exec("PRAGMA busy_timeout = 5000");
     connections.add(db);
-    const runner = new SqliteTaskRunner(db, workflows, { leaseMs: 100, now: () => now });
+    const runner = new SqliteTaskRunner(db, workflows, { leaseMs: 100, ...options, now: () => now });
     runner.initialize();
     return { db, runner, close: () => { db.close(); connections.delete(db); } };
   };
@@ -495,15 +495,17 @@ test("permission and claim guards stop model tools before their effects", async 
   assert.equal(effects, 0);
 });
 
-test("cancelling a recovered task keeps its later unknown model work in the concurrency scope", async t => {
+test("a reused lease expires on time and cancellation keeps unknown model work in the concurrency scope", async t => {
   const f = fixture(t), entered = gate(), release = gate();
-  const definition = workflow([save("first"), { id: "model", kind: "model", prepare: () => ({
+  const definition = workflow([{ ...save("first"), execute(db, context) {
+    f.advance(110); return save("first").execute(db, context);
+  } }, { id: "model", kind: "model", prepare: () => ({
     runtime: model({ name: "fixture", async complete() {
       entered.resolve(); await release.promise;
       return { content: [{ type: "text", text: "late" }], stopReason: "end_turn" };
     } }), input: { agentId: "a", input: "work", allowedTools: [] },
   }) }, save("second")]);
-  const a = f.open([definition]), b = f.open([definition]);
+  const a = f.open([definition], { minRemainingLeaseMs: 90 }), b = f.open([definition]);
   a.runner.enqueue(task, schedule);
   const pending = a.runner.runNext();
   await entered.promise;

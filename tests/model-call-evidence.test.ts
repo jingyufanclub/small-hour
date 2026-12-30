@@ -31,7 +31,13 @@ test("a retried decision retains both calls, their actual context and one charge
   let db = new DatabaseSync(path);
   t.after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
   const store = new SqliteModelCallStore(db, { content: { maxBytes: 16_384 },
-    attributes: () => ({ workflow: "selection", promptVersion: "1", sourceId: "source-1" }) }); store.initialize();
+    attributes: () => ({ workflow: "selection", promptVersion: "1" }),
+    recordSources(callId) {
+      assert(db.isTransaction);
+      db.prepare("INSERT INTO sources VALUES (?, 'source-1')").run(callId);
+    } });
+  store.initialize();
+  db.exec("CREATE TABLE sources (call_id TEXT PRIMARY KEY REFERENCES model_calls(call_id), source TEXT)");
   let attempts = 0;
   const result = await runtime(store, { name: "provider", model: "model-a", isRetryable: () => true,
     failureInfo: () => ({ status: "rejected", requestId: "provider-1" }), async complete(request) {
@@ -50,7 +56,9 @@ test("a retried decision retains both calls, their actual context and one charge
   assert.equal(captured<ModelCallRequest>(saved[0].request).system[0]?.text, "Choose using the supplied taste.");
   assert.deepEqual(captured<ModelCallRequest>(saved[0].request).messages, [{ role: "assistant", content: "Earlier choice: red." }, { role: "user", content: input.input }]);
   assert.deepEqual(saved[1].request, saved[0].request);
-  assert.deepEqual(saved[1].attributes, { workflow: "selection", promptVersion: "1", sourceId: "source-1" });
+  assert.deepEqual(saved[1].attributes, { workflow: "selection", promptVersion: "1" });
+  assert.deepEqual(db.prepare("SELECT call_id FROM sources WHERE source='source-1' ORDER BY rowid").all()
+    .map(row => row.call_id), result.modelCalls.map(call => call.callId));
   assert.deepEqual(captured<ProviderResponse>(saved[1].response), response);
   assert.equal(saved[0].failure?.code, "provider_failed");
   assert.equal(saved[0].response, null);
@@ -103,7 +111,10 @@ test("an invalid model selection remains inspectable while a recovered accepted 
 
 test("denied calls retain the proposed input and reason without dispatch while disabled capture keeps content out of storage", async t => {
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
-  const store = new SqliteModelCallStore(db, { content: { maxBytes: 16_384 } }); store.initialize();
+  const linked: string[] = [];
+  const store = new SqliteModelCallStore(db, { content: { maxBytes: 16_384 },
+    recordSources(callId) { assert(db.isTransaction); linked.push(callId); } });
+  store.initialize();
   let dispatched = 0;
   const provider: ModelProvider = { name: "provider", async complete() { dispatched++; return response; } };
   const denied = new SmallHourRuntime({ provider, persona: new StaticPersonaSource("Process."), memory: new EmptyMemorySource(),
@@ -111,6 +122,7 @@ test("denied calls retain the proposed input and reason without dispatch while d
   await assert.rejects(denied.turn(input), { code: "model_call_denied" });
   const id = String(db.prepare("SELECT call_id FROM model_calls").get()!.call_id);
   const record = store.inspect(id)!;
+  assert.deepEqual(linked, [id]);
   assert.equal(dispatched, 0); assert.equal(record.denial?.reason, "paused");
   assert.equal(captured<ModelCallRequest>(record.request).messages[0]?.content, input.input);
   assert.equal(record.response, null); assert.equal(record.chargedAmount, 0);
