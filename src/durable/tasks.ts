@@ -145,6 +145,21 @@ function operation(task: StoredTask, step: Plan[number]): OperationRequest {
     kind: task.kind, version: task.version, input: { input: task.input, steps: task.plan } };
 }
 
+function withDeliveryPolicy(state: TaskState): TaskState {
+  const step = state.steps[0];
+  if (step?.kind !== "delivery" || step.status === "completed") return state;
+  const delivery = step.delivery;
+  if (delivery.status !== "uncertain" && ["rejected", "deferred", "cancelled"].includes(state.status)
+    && (delivery.status !== state.status || !("reason" in delivery) || delivery.reason !== state.reason
+      || (delivery.status === "deferred" && delivery.dueAt !== state.dueAt))) {
+    const { attempts, createdAt, updatedAt } = delivery;
+    step.delivery = state.status === "deferred"
+      ? { attempts, createdAt, updatedAt, status: "deferred", reason: state.reason!, dueAt: state.dueAt, evidence: { authority: "task_policy" } }
+      : { attempts, createdAt, updatedAt, status: "rejected", reason: state.reason!, evidence: { authority: "task_policy" } };
+  }
+  return state;
+}
+
 function rejectedOutput(step: TaskStepState): boolean {
   return step.kind === "model" && step.status === "completed" && step.result.status === "rejected";
 }
@@ -275,7 +290,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (canonicalJson(identity(existing)) !== canonicalJson(selected) || canonicalJson(existing.plan) !== expectedPlan || existing.scheduleJson !== expectedSchedule) {
           throw new TaskError("contract_conflict", "This task identity is already bound to a different contract.");
         }
-        return this.snapshot(existing);
+        return withDeliveryPolicy(this.readProgress(existing));
       }
       const time = recordTime(this.now);
       const inserted = this.database.prepare(`INSERT INTO small_hour_tasks
@@ -284,14 +299,14 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         .get(selected.scope, selected.id, selected.kind, selected.version, canonicalJson(selected.input), expectedPlan, expectedSchedule,
           selectedSchedule.concurrencyScope, selectedSchedule.dueAt, time, time);
       if (!inserted) throw new TaskError("claim_lost", "The task transition did not commit one row.");
-      return this.snapshot(this.decode(inserted));
+      return this.readProgress(this.decode(inserted));
     });
   }
 
   inspect(key: Key): TaskState | undefined {
     return this.withReadSnapshot(() => {
       const task = this.read(key);
-      return task && this.snapshot(task);
+      return task && withDeliveryPolicy(this.readProgress(task));
     });
   }
 
@@ -299,22 +314,6 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     this.database.exec("SAVEPOINT small_hour_task_inspect");
     try { return read(); }
     finally { this.database.exec("RELEASE SAVEPOINT small_hour_task_inspect"); }
-  }
-
-  private snapshot(task: StoredTask, receipts?: ReadonlyMap<string, CompletedStep>): TaskState {
-    const state = this.readProgress(task, receipts);
-    const step = state.steps[0];
-    if (step?.kind !== "delivery" || step.status === "completed") return state;
-    const delivery = step.delivery;
-    if (delivery.status !== "uncertain" && ["rejected", "deferred", "cancelled"].includes(state.status)
-      && (delivery.status !== state.status || !("reason" in delivery) || delivery.reason !== state.reason
-        || (delivery.status === "deferred" && delivery.dueAt !== state.dueAt))) {
-      const { attempts, createdAt, updatedAt } = delivery;
-      step.delivery = state.status === "deferred"
-        ? { attempts, createdAt, updatedAt, status: "deferred", reason: state.reason!, dueAt: state.dueAt, evidence: { authority: "task_policy" } }
-        : { attempts, createdAt, updatedAt, status: "rejected", reason: state.reason!, evidence: { authority: "task_policy" } };
-    }
-    return state;
   }
 
   private readProgress(task: StoredTask, receipts?: ReadonlyMap<string, CompletedStep>): TaskState {
@@ -379,22 +378,24 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       if (decision.evidence == null) throw new TypeError("Worker termination requires evidence");
       selected = JSON.parse(canonicalJson({ claim: decision.claim, reason: decision.reason, evidence: decision.evidence }));
     } catch (cause) { throw new TaskError("invalid_request", "Claim revocation requires the inspected claim and verified worker-stop evidence.", { cause }); }
-    this.transaction(() => {
+    return this.transaction(() => {
       const task = this.required(key);
       if (task.status !== "running" || task.token !== selected.claim.token || task.workerId !== selected.claim.workerId) {
         throw new TaskError("task_changed", "The inspected claim is no longer current.");
       }
-      const state = this.snapshot(task);
+      const state = this.readProgress(task);
       const unresolved = state.steps.some(step => step.status === "unresolved");
       const status = unresolved ? "uncertain" : task.cancellationReason ? "cancelled" : "deferred";
-      const time = recordTime(this.now, task.updatedAt);
+      const dueAt = this.time(), reason = task.cancellationReason ?? selected.reason;
+      const time = recordTime(() => dueAt, task.updatedAt);
       const history = [...task.claimRevocations, { ...selected, revokedAt: time }];
       this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, due_at = ?,
         token = NULL, worker_id = NULL, lease_until = NULL, claim_revocations_json = ?, updated_at = ?
         WHERE scope = ? AND id = ? AND token = ?`)
-        .run(status, task.cancellationReason ?? selected.reason, this.time(), canonicalJson(history), time, key.scope, key.id, selected.claim.token));
+        .run(status, reason, dueAt, canonicalJson(history), time, key.scope, key.id, selected.claim.token));
+      return withDeliveryPolicy({ ...state, status, reason, dueAt, claim: null, leaseUntil: null,
+        claimRevocations: history, updatedAt: time });
     });
-    return this.inspect(key)!;
   }
 
   resolve(key: Key, resolution: TaskResolution): TaskState {
@@ -670,16 +671,15 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (!step.model.recovery) throw new TaskError("invalid_request", "This model step did not opt in to recovery.");
         if (step.model.checkpoint !== recovery.checkpoint) throw new TaskError("task_changed", "Model recovery requires the current inspected checkpoint.");
       }
-      if (saved) {
-        const outcome = savedOutcome(saved);
-        if (outcome) {
-          const { status, reason } = outcome;
-          if (task.status === status && task.reason === reason) return { settled: saved };
-          const updatedAt = recordTime(this.now, task.updatedAt);
-          this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
-            .run(status, reason, updatedAt, task.scope, task.id));
-          return { settled: { ...saved, status, reason, claim: null, leaseUntil: null, updatedAt } };
-        }
+      const outcome = saved && savedOutcome(saved);
+      if (saved && outcome) {
+        const { status, reason } = outcome;
+        if (task.status === status && task.reason === reason) return { settled: saved };
+        const updatedAt = recordTime(this.now, task.updatedAt);
+        this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL,
+          worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
+          .run(status, reason, updatedAt, task.scope, task.id));
+        return { settled: { ...saved, status, reason, claim: null, leaseUntil: null, updatedAt } };
       }
       const started = new Map<string, string | undefined>();
       let unresolvedModel = false;
@@ -751,7 +751,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
       return row;
     });
     if (!receipts) return this.inspect(task)!;
-    const completed = () => this.snapshot({ ...task, ...saved, dueAt, token: null, workerId: null, leaseUntil: null }, receipts);
+    const completed = () => this.readProgress({ ...task, ...saved, dueAt, token: null, workerId: null, leaseUntil: null }, receipts);
     // Multiple models can receive late attempt evidence. Read them from the same SQLite snapshot.
     return task.plan.length - receipts.size > 1 ? this.withReadSnapshot(completed) : completed();
   }
