@@ -84,7 +84,7 @@ type Key = Pick<OperationRequest, "scope" | "id">;
 type ModelRecovery = ModelStepRecoveryDecision & { stepId: string };
 type ClaimSelection = { key?: Key; recovery?: never } | { key: Key; recovery: ModelRecovery | "delivery" };
 type CompletedStep = Extract<TaskStepState, { status: "completed" }>;
-type ClaimResult = { task: StoredTask; unresolvedModel: boolean; started: Map<string, string | undefined> };
+type ClaimResult = { settled: TaskState } | { task: StoredTask; unresolvedModel: boolean; started: Map<string, string | undefined> };
 
 const activeClaim = "scope = ? AND id = ? AND format_version = 2 AND status = 'running' AND token = ? AND lease_until > ?";
 
@@ -143,6 +143,24 @@ function claimState(row: Record<string, unknown>) {
 function operation(task: StoredTask, step: Plan[number]): OperationRequest {
   return { scope: canonicalJson(["small-hour-task", task.scope, task.id]), id: step.id,
     kind: task.kind, version: task.version, input: { input: task.input, steps: task.plan } };
+}
+
+function rejectedOutput(step: TaskStepState): boolean {
+  return step.kind === "model" && step.status === "completed" && step.result.status === "rejected";
+}
+
+function savedOutcome(state: TaskState): Pick<TaskState, "status" | "reason"> | undefined {
+  const delivery = state.steps[0]?.delivery;
+  const exhausted = state.attempts - state.admissionPauses >= state.maxAttempts;
+  if (delivery && !exhausted) return;
+  const rejected = state.steps.some(rejectedOutput);
+  if (rejected || state.steps.at(-1)?.status === "completed") {
+    if (state.cancellationReason) return { status: "cancelled", reason: state.cancellationReason };
+    return rejected ? { status: "rejected", reason: "model_output_rejected" } : { status: "completed", reason: null };
+  }
+  if (!exhausted) return;
+  const uncertain = delivery ? delivery.status === "uncertain" : ["running", "uncertain", "paused"].includes(state.status);
+  return { status: uncertain ? "uncertain" : "failed", reason: "attempt_limit" };
 }
 
 export class TaskLocalOperation<Database> {
@@ -284,21 +302,30 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
   }
 
   private snapshot(task: StoredTask, receipts?: ReadonlyMap<string, CompletedStep>): TaskState {
+    const state = this.readProgress(task, receipts);
+    const step = state.steps[0];
+    if (step?.kind !== "delivery" || step.status === "completed") return state;
+    const delivery = step.delivery;
+    if (delivery.status !== "uncertain" && ["rejected", "deferred", "cancelled"].includes(state.status)
+      && (delivery.status !== state.status || !("reason" in delivery) || delivery.reason !== state.reason
+        || (delivery.status === "deferred" && delivery.dueAt !== state.dueAt))) {
+      const { attempts, createdAt, updatedAt } = delivery;
+      step.delivery = state.status === "deferred"
+        ? { attempts, createdAt, updatedAt, status: "deferred", reason: state.reason!, dueAt: state.dueAt, evidence: { authority: "task_policy" } }
+        : { attempts, createdAt, updatedAt, status: "rejected", reason: state.reason!, evidence: { authority: "task_policy" } };
+    }
+    return state;
+  }
+
+  private readProgress(task: StoredTask, receipts?: ReadonlyMap<string, CompletedStep>): TaskState {
     const { plan, token, workerId, scheduleJson: _schedule, ...state } = task;
     const steps: TaskStepState[] = plan.map(step => {
       const completed = receipts?.get(step.id);
       if (completed) return completed;
       const request = step.kind === "delivery" ? identity(task) : operation(task, step);
       if (step.kind === "delivery") {
-        let delivery = this.deliveries.inspect(task);
+        const delivery = this.deliveries.inspect(task);
         if (delivery.attempts.length > task.attempts) throw new TaskError("invalid_task", "Delivery attempts exceed task claims.");
-        if (!acceptedDelivery(delivery) && delivery.status !== "uncertain" && ["rejected", "deferred", "cancelled"].includes(state.status)
-          && (delivery.status !== state.status || !("reason" in delivery) || delivery.reason !== state.reason
-            || (delivery.status === "deferred" && delivery.dueAt !== state.dueAt))) {
-          const { attempts, createdAt, updatedAt } = delivery;
-          delivery = state.status !== "deferred" ? { attempts, createdAt, updatedAt, status: "rejected", reason: state.reason!, evidence: { authority: "task_policy" } }
-            : { attempts, createdAt, updatedAt, status: "deferred", reason: state.reason!, dueAt: state.dueAt, evidence: { authority: "task_policy" } };
-        }
         return acceptedDelivery(delivery) ? { id: step.id, kind: "delivery", request, delivery, status: "completed" }
           : { id: step.id, kind: "delivery", request, delivery, status: delivery.attempts.length ? "unresolved" : "not_started" };
       }
@@ -316,7 +343,7 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     let unfinished = false;
     for (const step of steps) {
       if (unfinished && step.status !== "not_started") throw new TaskError("invalid_task", "Stored steps are out of order.");
-      if (step.status !== "completed" || (step.model?.status === "completed" && step.model.result.status === "rejected")) unfinished = true;
+      if (step.status !== "completed" || rejectedOutput(step)) unfinished = true;
     }
     if (state.status === "completed" && unfinished) throw new TaskError("invalid_task", "Completed tasks require every step to have an accepted result.");
     const pauses = steps.reduce((count, step) => count + (step.model ? admissionPauseCount(step.model) : 0), 0);
@@ -399,8 +426,9 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
     return this.executeClaimed(claimed, options);
   }
 
-  private async executeClaimed({ task: claimed, unresolvedModel, started }: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
-    if (claimed.status !== "running") return this.inspect(claimed);
+  private async executeClaimed(selection: ClaimResult, options: { signal?: AbortSignal }, recovery?: ModelRecovery): Promise<TaskRunResult | undefined> {
+    if ("settled" in selection) return selection.settled;
+    const { task: claimed, unresolvedModel, started } = selection;
     if (!recovery && unresolvedModel) {
       return this.finish(claimed, "uncertain", "model_step_unresolved");
     }
@@ -630,7 +658,8 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         return undefined;
       }
       const task = this.decode(candidate);
-      const steps = task.attempts === 0 && task.plan[0]?.kind !== "delivery" ? [] : this.snapshot(task).steps;
+      const saved = task.attempts === 0 && task.plan[0]?.kind !== "delivery" ? undefined : this.readProgress(task);
+      const steps = saved?.steps ?? [];
       const workflow = this.definition(task);
       if (canonicalJson(plan(workflow.steps)) !== canonicalJson(task.plan)) throw new TaskError("contract_conflict", "The stored task requires its original step manifest.");
       if (recovery) {
@@ -641,24 +670,23 @@ export class SqliteTaskRunner<Database extends SqliteDatabase> {
         if (!step.model.recovery) throw new TaskError("invalid_request", "This model step did not opt in to recovery.");
         if (step.model.checkpoint !== recovery.checkpoint) throw new TaskError("task_changed", "Model recovery requires the current inspected checkpoint.");
       }
+      if (saved) {
+        const outcome = savedOutcome(saved);
+        if (outcome) {
+          const { status, reason } = outcome;
+          if (task.status === status && task.reason === reason) return { settled: saved };
+          const updatedAt = recordTime(this.now, task.updatedAt);
+          this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
+            .run(status, reason, updatedAt, task.scope, task.id));
+          return { settled: { ...saved, status, reason, claim: null, leaseUntil: null, updatedAt } };
+        }
+      }
       const started = new Map<string, string | undefined>();
       let unresolvedModel = false;
       for (const step of steps) {
         if (step.status === "not_started") break;
         started.set(step.id, step.model?.attemptId);
         if (step.kind === "model" && step.status === "unresolved") unresolvedModel = true;
-      }
-      if (task.attempts - task.admissionPauses >= task.maxAttempts) {
-        const delivery = steps[0]?.delivery;
-        const delivered = delivery && acceptedDelivery(delivery);
-        const uncertain = delivery ? delivery.status === "uncertain" : ["running", "uncertain", "paused"].includes(task.status);
-        const status = delivered ? (task.cancellationReason ? "cancelled" : "completed") : uncertain ? "uncertain" : "failed";
-        const reason = delivered ? task.cancellationReason : "attempt_limit";
-        if (task.status !== status || task.reason !== reason || task.token !== null || task.leaseUntil !== null) {
-          this.changed(this.database.prepare(`UPDATE small_hour_tasks SET status = ?, reason = ?, token = NULL, worker_id = NULL, lease_until = NULL, updated_at = ? WHERE scope = ? AND id = ?`)
-            .run(status, reason, recordTime(this.now, task.updatedAt), task.scope, task.id));
-        }
-        return { task: this.required(task), unresolvedModel, started };
       }
       const leaseUntil = now + this.leaseMs; integer(leaseUntil);
       const token = randomUUID(), updatedAt = recordTime(this.now, task.updatedAt);
