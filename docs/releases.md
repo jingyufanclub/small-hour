@@ -1,14 +1,18 @@
 # Install and upgrade
 
-Requires Node.js 26.10+ with ESM imports. Install the built [0.23.1 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.23.1):
+Requires Node.js 26.10+ with ESM imports. Install the built [0.23.2 artifact](https://github.com/jingyufanclub/small-hour/releases/tag/v0.23.2):
 
 ```sh
-npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.23.1/small-hour-0.23.1.tgz
+npm install --save-exact https://github.com/jingyufanclub/small-hour/releases/download/v0.23.2/small-hour-0.23.2.tgz
 ```
 
 Commit your manifest and lockfile; `npm ci` verifies recorded integrity. Releases include `SHA256SUMS`.
 
 Artifacts include JavaScript and TypeScript declarations. Public npm publication is not configured. Source installs require `nvm use`, `npm ci`, and `npm run build` at a pinned commit.
+
+## From 0.23.1
+
+A worker interrupted after saving the final step can finish the task from that result, even at the attempt limit. Resuming still requires the existing claim and permission checks. This patch adds no provider attempts or storage changes.
 
 ## From 0.23.0
 
