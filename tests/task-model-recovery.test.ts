@@ -285,7 +285,7 @@ test("verified worker loss reuses a saved model result after final task storage 
   const workflow = definition(runtime({ name: "fixture", async complete() {
     calls++; return { content: [{ type: "text", text: "Saved." }], stopReason: "end_turn" };
   } }));
-  const a = f.open(workflow, "worker-a"); a.runner.enqueue(task, schedule);
+  const a = f.open(workflow, "worker-a"); a.runner.enqueue(task, { ...schedule, maxAttempts: 1 });
   a.db.exec("CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON small_hour_tasks WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'storage interruption'); END");
   await assert.rejects(a.runner.run(task), /storage interruption/);
   const running = a.runner.inspect(task)!;
@@ -293,7 +293,13 @@ test("verified worker loss reuses a saved model result after final task storage 
   a.db.exec("DROP TRIGGER fail_finish"); a.close();
   const b = f.open(workflow, "worker-b");
   b.runner.revokeClaim(task, { claim: running.claim!, reason: "Supervisor confirmed worker exit", evidence: { exitedWorker: "worker-a" } });
-  assert.equal((await b.runner.run(task))?.status, "completed");
+  const resumed = await b.runner.run(task);
+  assert.equal(resumed?.status, "completed");
+  assert.equal(resumed.attempts, 1);
+  const saved = resumed.steps[1];
+  assert.ok(saved?.kind === "model" && saved.status === "completed");
+  assert.equal(saved.result.output, "Saved.");
+  assert.equal(await b.runner.runNext(), undefined);
   assert.equal(calls, 1);
   assert.equal(b.db.prepare("SELECT count(*) n FROM effects").get()?.n, 2);
 });

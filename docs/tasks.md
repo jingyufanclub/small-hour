@@ -30,6 +30,7 @@ flowchart LR
     App -->|runNext| Next[Next eligible task]
     Exact --> Claim[Same claim checks]
     Next --> Claim
+    Claim -->|All local and model work finished, or output rejected| Close[Return the saved outcome without a new claim]
     Claim -->|claimed| Steps[Authorize and verify the live claim before effects]
     Claim -->|unavailable| Idle[Return undefined]
     Steps -->|Single-call spending| Admission[Check reservation policy and live claim]
@@ -55,7 +56,7 @@ A **claim** gives temporary ownership until its **lease** expires after `leaseMs
 
 Claims consume attempts, including permission deferrals and recovery. [Opted-in admission pauses](admission-pauses.md) preserve the allowance and require explicit resumption. Permission returns `allow`, `rejected` with a reason, or `deferred` with a reason/due time.
 
-A task must be claimed before its steps can start. The first claim starts with empty steps. Recovery reads saved results. Each new local step checks ownership and cancellation inside its write transaction. The transaction excludes competing writers. Permission, worker abort and expiry are checked again before commit. On completion the runner returns committed local receipts and model evidence with the final task status. It reuses newly completed results and reads recovered model histories to include late reports. Rejected model output rejects the task. Deferral reserves no ordering.
+A task must be claimed before its steps can start. The first claim starts with empty steps. After interruption the runner checks saved results before spending another attempt. When all local and model steps have finished or an output check has rejected a result, the runner closes the task even at the attempt limit. Closing uses the saved receipts without running preparation or application parsers again. A recorded cancellation takes precedence. Each new local step checks ownership and cancellation inside its write transaction. The transaction excludes competing writers. Permission, worker abort and expiry are checked again before commit. On completion the runner returns committed local receipts and model evidence with the final task status. It reuses newly completed results and reads recovered model histories to include late reports. Rejected model output rejects the task. Deferral reserves no ordering.
 
 The application authorizes each new model step before preparation, each provider send or tool execution, and acceptance of the result. Progress and accounting check worker ownership and cancellation independently.
 
@@ -86,7 +87,7 @@ An optional opaque `workerId` identifies each claim's owner. `inspect(key).claim
 
 The host owns proof of termination. A disconnected client, slow call, expired health check or newly started server is insufficient. The runtime performs no process detection and starts no worker. Without verified termination, retain normal lease protection.
 
-Revocation preserves completed steps, original input, attempt limits and spending evidence. Unfinished model or delivery steps become uncertain and still require explicit reconciliation/recovery. Otherwise the task becomes immediately eligible, unless cancelled. A late revoked worker cannot commit later steps or accept output; remote charges/effects may still need reconciliation. Permissions are checked when execution resumes.
+Revocation preserves completed steps, original input, attempt limits and spending evidence. Unfinished model or delivery steps become uncertain and still require explicit reconciliation/recovery. Otherwise the task becomes immediately eligible, unless cancelled. A late revoked worker cannot commit later steps or accept output; remote charges/effects may still need reconciliation. New work still requires permission.
 
 ```mermaid
 flowchart LR

@@ -562,7 +562,7 @@ test("a lease renewed between steps can expire after the final checkpoint withou
     }) },
   ]);
   const app = f.open([definition]);
-  app.runner.enqueue(task, schedule);
+  app.runner.enqueue(task, { ...schedule, maxAttempts: 1 });
   app.db.function("expire", () => { f.advance(250); return 1; });
   app.db.exec(`CREATE TEMP TRIGGER expire_lease AFTER UPDATE ON small_hour_model_steps
     WHEN NEW.status = 'completed' BEGIN SELECT expire(); END`);
@@ -572,9 +572,10 @@ test("a lease renewed between steps can expire after the final checkpoint withou
   assert.deepEqual(interrupted.steps.map(step => step.status), ["completed", "completed"]);
   app.close();
   const replacement = f.open([definition]);
-  const resumed = await replacement.runner.run(task);
+  const resumed = await replacement.runner.runNext();
   assert.equal(resumed?.status, "completed");
   assert.equal(resumed.claim, null);
+  assert.equal(resumed.attempts, 1);
   assert.equal(replacement.db.prepare("SELECT count(*) n FROM effects").get()?.n, 1);
   assert.equal(calls, 1);
 });
@@ -602,18 +603,22 @@ test("a local step cannot commit after its claim expires", async t => {
   assert.equal(app.db.prepare("SELECT count(*) n FROM small_hour_operation_receipts").get()?.n, 0);
 });
 
-test("model output rejection remains rejected and cannot be relabelled as completed", async t => {
+test("saved model rejection ends an interrupted task without another claim", async t => {
   const f = fixture(t);
   const runtime = new SmallHourRuntime({ persona: new StaticPersonaSource("Use facts."), memory: new EmptyMemorySource(),
     provider: { name: "fixture", async complete() { return { content: [{ type: "text", text: "unsupported" }], stopReason: "end_turn" }; } },
     outputPolicy: { apply: () => ({ accepted: false, output: "", issues: ["unsupported_fact"] }) } });
-  const app = f.open([workflow([{ id: "model", kind: "model", prepare: () => ({ runtime, input: { agentId: "a", input: "work", allowedTools: [] } }) }])]);
+  const app = f.open([workflow([{ id: "model", kind: "model", prepare: () => ({ runtime, input: { agentId: "a", input: "work", allowedTools: [] } }) }, save()])]);
   app.runner.enqueue(task, schedule);
+  app.db.exec("CREATE TEMP TRIGGER fail_finish BEFORE UPDATE OF status ON small_hour_tasks WHEN NEW.status='rejected' BEGIN SELECT RAISE(ABORT,'storage interruption'); END");
+  await assert.rejects(app.runner.runNext(), /storage interruption/);
+  app.db.exec("DROP TRIGGER fail_finish");
+  f.advance(201);
   const result = await app.runner.runNext();
+  assert.equal(result?.attempts, 1);
   assert.equal(result?.status, "rejected"); assert.equal(result?.reason, "model_output_rejected");
   assert.equal(result?.steps[0]?.model?.status, "completed");
-  app.db.prepare("UPDATE small_hour_tasks SET status = 'completed', reason = NULL").run();
-  assert.throws(() => app.runner.inspect(task), { code: "invalid_task" });
+  assert.equal(result.steps[1]?.status, "not_started");
 });
 
 test("attempt exhaustion retains an interrupted model call and its occupied scope", async t => {
