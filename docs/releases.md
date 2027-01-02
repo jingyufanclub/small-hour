@@ -12,7 +12,7 @@ Artifacts include JavaScript and TypeScript declarations. Public npm publication
 
 ## From 0.23.1
 
-A worker interrupted after saving the final step can finish the task from that result, even at the attempt limit. Resuming still requires the existing claim and permission checks. This patch adds no provider attempts or storage changes.
+A worker interrupted after saving the final step can finish the task from that result, even at the attempt limit. The runner verifies the saved result and closes the task without a new claim. New work still requires a live claim and permission. This patch adds no provider attempts or storage changes.
 
 ## From 0.23.0
 
